@@ -153,14 +153,19 @@ jobs:
             platform: linux/amd64
             artifact: mercury-desktop-linux-amd64
             output_glob: 'build/bin/mercury*'
+            # The runner installs WebKitGTK 4.1 (libwebkit2gtk-4.1-dev); without
+            # webkit2_41 Wails links webkit2gtk-4.0, which the runner lacks.
+            tags: 'wails webkit2_41'
           - os: macos-latest
             platform: darwin/universal
             artifact: mercury-desktop-macos-universal
             output_glob: 'build/bin/mercury-macos-universal.zip'
+            tags: 'wails'
           - os: windows-latest
             platform: windows/amd64
             artifact: mercury-desktop-windows-amd64
             output_glob: 'build/bin/mercury*.exe'
+            tags: 'wails'
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -204,7 +209,7 @@ jobs:
         working-directory: ./cmd/mercury
         env:
           CGO_ENABLED: '1'
-        run: wails build -platform ${{ matrix.platform }} -clean -tags wails
+        run: wails build -platform ${{ matrix.platform }} -clean -tags "${{ matrix.tags }}"
 
       - name: Package macOS .app to .zip
         if: matrix.os == 'macos-latest'
