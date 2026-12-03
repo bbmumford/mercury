@@ -646,28 +646,15 @@ func marshalStoreAd(ad *StoreAd) ([]byte, error) {
 }
 
 func unmarshalStoreAd(data []byte) (*StoreAd, error) {
-	// Try JSON envelope first (new format with addresses).
 	var wire storeAdWire
-	if err := json.Unmarshal(data, &wire); err == nil && len(wire.Core) > 0 {
-		msg := &pb.StoreAdProto{}
-		if err := proto.Unmarshal(wire.Core, msg); err != nil {
-			return nil, err
-		}
-		return &StoreAd{
-			OwnerPubKey:  msg.OwnerPubKey,
-			Name:         msg.Name,
-			Categories:   msg.Categories,
-			Version:      msg.Version,
-			ListingCount: msg.ListingCount,
-			MerkleRoot:   msg.MerkleRoot,
-			Signature:    msg.Signature,
-			Addresses:    wire.Addresses,
-		}, nil
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return nil, fmt.Errorf("store: store ad envelope: %w", err)
 	}
-
-	// Fall back to raw protobuf (backward compatibility with old nodes).
+	if len(wire.Core) == 0 {
+		return nil, errors.New("store: store ad envelope carries no core")
+	}
 	msg := &pb.StoreAdProto{}
-	if err := proto.Unmarshal(data, msg); err != nil {
+	if err := proto.Unmarshal(wire.Core, msg); err != nil {
 		return nil, err
 	}
 	return &StoreAd{
@@ -678,6 +665,7 @@ func unmarshalStoreAd(data []byte) (*StoreAd, error) {
 		ListingCount: msg.ListingCount,
 		MerkleRoot:   msg.MerkleRoot,
 		Signature:    msg.Signature,
+		Addresses:    wire.Addresses,
 	}, nil
 }
 
