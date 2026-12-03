@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.2.0](https://github.com/bbmumford/mercury/compare/v0.1.0...v0.2.0) (2026-12-03)
+
+
+### ⚠ BREAKING CHANGES
+
+* the wasm bridge and the marketplace scripts keep one name for each thing
+
+### Bug Fixes
+
+* the wallet's create-account dialog calls Plutus.createAccountOnChain ([1a024f5](https://github.com/bbmumford/mercury/commit/1a024f5658ebd1d1eb02406ad199721ff8ee0377))
+
+
+### Code Refactoring
+
+* the wasm bridge and the marketplace scripts keep one name for each thing ([c065773](https://github.com/bbmumford/mercury/commit/c065773b5974fa6c054cfe2599ded8edbbf3df60))
+
 ## [0.1.0](https://github.com/bbmumford/mercury/compare/v0.0.1...v0.1.0) (2026-11-28)
 
 
