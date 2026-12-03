@@ -287,12 +287,11 @@
 
     document.getElementById('ca-create').addEventListener('click', function () {
       var chain = document.getElementById('ca-chain').value;
-      var name  = document.getElementById('ca-name').value.trim();
       var btn = this;
       btn.disabled = true;
       btn.textContent = 'Deriving key...';
 
-      window.Plutus.createAccount(chain, name || undefined)
+      window.Plutus.createAccountOnChain(chain)
         .then(function (acct) {
           close();
           var shown = acct.address ? H.shortHex(acct.address, 6, 4) : '(pending)';
