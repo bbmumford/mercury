@@ -313,12 +313,10 @@ func buildMinervaNode(cfg Config) (*minerva_sdk.Node, error) {
 // buildPlutusSDK wires a Plutus SDK. Minerva wires engine sharing
 // separately after construction.
 func buildPlutusSDK(cfg Config) (*plutus.PlutusSDK, error) {
-	// Copy PRCAddresses into the plutus.Config so the SDK sees the same
-	// canonical trust anchors as the runtime. When the runtime's
-	// PRCAddresses is nil we leave plutus.Config's field empty — plutus
-	// will fall back to its canonical.PRC defaults at wallet verification
-	// time. An explicitly non-nil map (including empty) overrides those
-	// defaults, which is what testnet / rollback operators rely on.
+	// Copy PRCAddresses into the plutus.Config so the SDK's wallet resolves
+	// each chain's PRC from the same map as the runtime. A chain the map
+	// does not list has no PRC address, and the wallet refuses to verify
+	// fees on it.
 	pcfg := plutus.Config{
 		PRCAddresses: map[string]string{},
 	}

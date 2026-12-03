@@ -171,10 +171,10 @@ type Config struct {
 	// and an attestation-log root an omitted attester can dispute). Empty map falls back to Multicall3; missing
 	// individual entries fall back per-chain.
 	//
-	// Production deployments typically leave this nil and let the runtime
-	// default it from plutus/canonical.PRC (the compiled-in canonical
-	// CREATE2 deployments). Callers that want to pin a different PRC
-	// (testnet, custom deployment, rollback scenario) set it explicitly.
+	// Nothing fills it from the compiled-in canonical address: the wallet
+	// resolves a chain's PRC only from this map, and accepts it only when it
+	// is the canonical PRC on that chain
+	// (plutus/canonical.IsCanonicalPRCAddress).
 	PRCAddresses map[string]string
 
 	// Governor is an optional resource-pressure hook. When set, fee
