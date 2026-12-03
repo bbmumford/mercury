@@ -63,7 +63,6 @@ var mercuryMethodCategories = map[string]wasmratelimit.Category{
 
 	// Crypto-gated
 	"createIdentity":   wasmratelimit.CategoryCryptoGated,
-	"importIdentity":   wasmratelimit.CategoryCryptoGated,
 	"getMnemonic":      wasmratelimit.CategoryCryptoGated,
 	"generateMnemonic": wasmratelimit.CategoryCryptoGated,
 	"logout":           wasmratelimit.CategoryCryptoGated,

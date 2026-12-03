@@ -82,13 +82,6 @@ func (b *jsBridge) createIdentity(this js.Value, args []js.Value) interface{} {
 	})
 }
 
-// importIdentity is an alias for createIdentity, used by the UI when the
-// user pastes an existing recovery phrase.
-// Mercury.importIdentity(mnemonic) -> Promise<{pubkey, displayName}>
-func (b *jsBridge) importIdentity(this js.Value, args []js.Value) interface{} {
-	return b.createIdentity(this, args)
-}
-
 // logout clears the in-memory session state but leaves registered passkey
 // metadata intact so the user can sign in again with the same passkey.
 // Mercury.logout()
@@ -1219,7 +1212,6 @@ func marshalArbitrator(mp arbitration.MercuryArbitratorProfile, pp *plutusArb.Ar
 		"id":             pubHex,
 		"pubkey":         pubHex,
 		"specialisation": specs,
-		"specialization": specs, // both spellings for UI compat
 		"fee":            feeStr,
 		"feeBPS":         pp.FeeBPS,
 		"responseTime":   respStr,

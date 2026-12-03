@@ -240,9 +240,8 @@ func New(config Config) (*MercurySDK, error) {
 	// same gossip fan-out. The identity is derived from the store owner key
 	// (ed25519) so message signatures verify against the store owner's
 	// public key on the wire. Register the observability hook so every
-	// Conversation.Send mirrors the MessagingSentCount metric that used to
-	// live in Mercury's own messaging package — this keeps the OTel counter
-	// without forcing Minerva to import plutus/observability.
+	// Conversation.Send counts in the MessagingSentCount metric, which keeps
+	// the OTel counter without Minerva importing plutus/observability.
 
 	minervaIdent := &minerva_messaging.KeypairIdentity{
 		KP: &minerva_identity.Keypair{

@@ -64,7 +64,6 @@ func main() {
 	// Identity / auth
 	set("generateMnemonic", bridge.generateMnemonic)
 	set("createIdentity", bridge.createIdentity)
-	set("importIdentity", bridge.importIdentity)
 	set("logout", bridge.logout)
 	set("getMnemonic", bridge.getMnemonic)
 	set("getIdentity", bridge.getIdentity)

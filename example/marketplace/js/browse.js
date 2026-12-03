@@ -462,8 +462,8 @@
     // Checkout
     document.getElementById('listing-checkout').addEventListener('click', function () {
       var selectedVariant = container.querySelector('.variant-option.selected');
-      if (window.MercuryOrder && window.MercuryOrder.showCheckout) {
-        window.MercuryOrder.showCheckout(listing.id, {
+      if (window.Orders && window.Orders.showCheckout) {
+        window.Orders.showCheckout(listing.id, {
           variant: selectedVariant ? selectedVariant.dataset.variant : null,
           quantity: qty,
         });

@@ -257,7 +257,7 @@
       btn.disabled = true;
       btn.textContent = 'Restoring...';
 
-      window.Mercury.importIdentity(input)
+      window.Mercury.createIdentity(input)
         .then(function (user) {
           return dbPut('current', {
             pubkey: user.pubkey,
@@ -411,16 +411,6 @@
     loginWithPasskey: loginWithPasskey,
     logout: logout,
     hasStoredIdentity: hasStoredIdentity
-  };
-
-  // Backward-compat alias
-  window.MercuryAuth = {
-    showLanding: showAuthScreen,
-    showCreateAccount: showCreateAccount,
-    showImportAccount: showImportAccount,
-    showPasskeySetup: showPasskeySetup,
-    loginWithPasskey: loginWithPasskey,
-    logout: logout
   };
 
 })();

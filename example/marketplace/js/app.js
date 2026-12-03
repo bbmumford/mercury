@@ -13,7 +13,7 @@
     '#/home':     function ()    { window.MercuryBrowse.renderHome(); },
     '#/browse':   function ()    { window.MercuryBrowse.renderBrowse(); },
     '#/store':    function ()    { window.MercuryStore.renderMyStore(); },
-    '#/orders':   function ()    { window.MercuryOrder.renderOrders(); },
+    '#/orders':   function ()    { window.Orders.renderOrders(); },
     '#/wallet':   function ()    { window.MercuryWallet.renderWallet(); },
     '#/messages': function ()    { window.MercuryMessaging.renderMessages(); },
     '#/settings': function ()    { window.Settings.renderSettings(); },
@@ -64,7 +64,7 @@
     var orderMatch = hash.match(/^#\/order\/(.+)$/);
     if (orderMatch) {
       updateNavActive('#/orders');
-      window.MercuryOrder.renderOrderDetail(decodeURIComponent(orderMatch[1]));
+      window.Orders.renderOrderDetail(decodeURIComponent(orderMatch[1]));
       return;
     }
 
@@ -133,8 +133,7 @@
       logoutLink.addEventListener('click', function (e) {
         e.preventDefault();
         overlay.classList.add('hidden');
-        if (window.MercuryAuth) window.MercuryAuth.logout();
-        else if (window.Auth) window.Auth.logout();
+        window.Auth.logout();
       });
     }
   }
@@ -278,11 +277,7 @@
         updateUnreadBadge();
 
         // Show auth screen
-        if (window.Auth && window.Auth.showAuthScreen) {
-          window.Auth.showAuthScreen();
-        } else if (window.MercuryAuth && window.MercuryAuth.showLanding) {
-          window.MercuryAuth.showLanding();
-        }
+        window.Auth.showAuthScreen();
       })
       .catch(function (err) {
         window.MercuryUI.hideLoading();

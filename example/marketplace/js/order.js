@@ -795,7 +795,7 @@
     });
   }
 
-  // ---- Expose (both namespaces for compatibility) ----
+  // ---- Expose ----
 
   var api = {
     renderOrders: renderOrders,
@@ -807,6 +807,5 @@
   };
 
   window.Orders = api;
-  window.MercuryOrder = api;
 
 })();
