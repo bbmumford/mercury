@@ -128,6 +128,7 @@ func (r *Runtime) startBlobReplicator(ctx context.Context) error {
 
 	advertiser, err := advertise.New(store, r.plutus.Engine, advertise.Config{
 		PeerID: peerID,
+		Signer: advertise.Ed25519Signer{Priv: r.plutus.IdentityKey},
 	})
 	if err != nil {
 		return fmt.Errorf("mesh: construct blob advertiser: %w", err)
