@@ -6,7 +6,7 @@ require (
 	github.com/ORBTR/aether v0.0.118
 	github.com/bbmumford/diststore v0.1.1
 	github.com/bbmumford/ledger v0.1.0
-	github.com/bbmumford/minerva v0.1.0
+	github.com/bbmumford/minerva v0.4.0
 	github.com/bbmumford/plutus v0.1.0
 	github.com/bbmumford/whisper v0.0.20
 	github.com/wailsapp/wails/v2 v2.12.0
@@ -21,6 +21,7 @@ require (
 	github.com/aead/siphash v1.0.1 // indirect
 	github.com/bbmumford/filekind v0.1.2 // indirect
 	github.com/bbmumford/ratelimit v0.1.0 // indirect
+	github.com/bbmumford/reach v0.2.0 // indirect
 	github.com/bbmumford/swarm v0.2.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bep/debounce v1.2.1 // indirect
