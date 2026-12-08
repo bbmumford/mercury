@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.2.1](https://github.com/bbmumford/mercury/compare/v0.2.0...v0.2.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* mercury requires minerva v0.4.0, so a build without the workspace shows a member's own sent messages ([b4c34b6](https://github.com/bbmumford/mercury/commit/b4c34b644e6328efde0527a2b55fd16925515c92))
+* the blob advertiser signs every advertisement with the node's identity key ([bb36985](https://github.com/bbmumford/mercury/commit/bb3698528d02dfbddbfe59239141cabbb7db5c29))
+* the desktop and browser apps show every conversation message as its plaintext, sent or received, on every render ([b21b455](https://github.com/bbmumford/mercury/commit/b21b4558106dfa73593fbe7eb8ae2a08ff387ce0))
+
 ## [0.2.0](https://github.com/bbmumford/mercury/compare/v0.1.0...v0.2.0) (2026-12-03)
 
 
