@@ -5,36 +5,25 @@
 package main
 
 import (
-	"bytes"
 	"context"
-	"encoding/hex"
-	"encoding/json"
+	"crypto/ed25519"
+	"crypto/rand"
 	"flag"
 	"fmt"
-	"io"
 	"log"
-	"math/big"
 	"net/http"
 	"os"
 	"os/signal"
 	"path/filepath"
-	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
 	mercury "github.com/bbmumford/mercury"
-	"github.com/bbmumford/mercury/arbitration"
 	"github.com/bbmumford/mercury/discovery"
 	meshruntime "github.com/bbmumford/mercury/runtime/mesh"
-	"github.com/bbmumford/mercury/store"
 	minerva_sdk "github.com/bbmumford/minerva/sdk"
 	plutus "github.com/bbmumford/plutus"
-	plutusbtc "github.com/bbmumford/plutus/adapter/btc"
-	plutusevm "github.com/bbmumford/plutus/adapter/evm"
 	"github.com/bbmumford/plutus/observability/exporters"
-	plutuswallet "github.com/bbmumford/plutus/wallet"
-	plutuswitness "github.com/bbmumford/plutus/witness"
 )
 
 // Usage:
@@ -59,6 +48,7 @@ func main() {
 	announce := flag.String("announce", "", "comma-separated custom announce addresses (e.g., wss://my-store.com:443)")
 	dnsRecords := flag.String("dns-txt", "", "comma-separated DNS TXT records to publish")
 	announceInterval := flag.Duration("announce-interval", 5*time.Minute, "how often to re-announce")
+	relayURL := flag.String("relay", "", "ws:// or wss:// URL of the relay host this node joins the mesh through (required: the marketplace runs on the mesh)")
 	relayBootstrap := flag.String("relay-bootstrap", "", "comma-separated relay node addresses for bootstrap (e.g., wss://relay1.mercury.net:443)")
 
 	// balance-witness flags: RPC URLs used when --roles includes balance-witness.
@@ -209,6 +199,22 @@ func main() {
 		log.Printf("mercury-node: relay bootstrap addresses=%v", relayAddrs)
 	}
 
+	// The marketplace runs on the mesh: this node's swarm node is composed
+	// over the relay host it joins through, keyed by the store's key.
+	if *relayURL == "" {
+		log.Fatalf("mercury-node: --relay is required: the marketplace runs on the mesh through a relay host")
+	}
+	_, nodeKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		log.Fatalf("mercury-node: node key: %v", err)
+	}
+	relaySession, err := mercury.JoinRelayNode(context.Background(), *relayURL, nodeKey)
+	if err != nil {
+		log.Fatalf("mercury-node: %v", err)
+	}
+	defer relaySession.Close()
+	log.Printf("mercury-node: joined the mesh through relay %s", relaySession.Relay())
+
 	// Build SDK config.
 	cfg := mercury.Config{
 		AppID:            "mercury",
@@ -221,7 +227,9 @@ func main() {
 			ListenAddress:   fmt.Sprintf(":%d", *port),
 			PersistencePath: *dataDir,
 		},
-		PlutusConfig: plutus.Config{},
+		PlutusConfig:  plutus.Config{},
+		Swarm:         relaySession.Node(),
+		StoreOwnerKey: nodeKey,
 	}
 
 	// Initialize MercurySDK.
@@ -252,7 +260,7 @@ func main() {
 			Interval:   *announceInterval,
 			NodePubKey: sdk.PublicKey(),
 		}
-		sdk.Announcer = discovery.NewAnnouncer(bootstrapCfg, sdk.Engine, sdk.Commerce.IdentityKey)
+		sdk.Announcer = discovery.NewAnnouncer(bootstrapCfg, sdk.Swarm, sdk.Commerce.IdentityKey)
 		log.Printf("mercury-node: created announcer from --relay-bootstrap, addresses=%v", relayAddrs)
 	}
 
@@ -334,6 +342,7 @@ func main() {
 			}
 		}
 		meshCfg := meshruntime.Config{
+			Node:                         relaySession.Node(),
 			EnableReplication:            *meshEnableReplicator,
 			EnableBlobProvider:           *meshEnableBlobProvider,
 			EnableMessageRelay:           *meshEnableRelay,
@@ -351,6 +360,11 @@ func main() {
 			MaintainerWallets:            meshMaintainers,
 			FeeDistributionWindow:        *meshFeeDistributionWindow,
 			FeeDistributionUseMulticall3: *feeDistUseMulticall3,
+		}
+		if *meshEnableWitness {
+			meshCfg.TxSubmitters = evmSubmitters(map[string]string{
+				"ethereum": *rpcEthereum, "polygon": *rpcPolygon, "arbitrum": *rpcArbitrum, "bsc": *rpcBSC,
+			})
 		}
 		rt, err := meshruntime.NewRuntime(meshCfg)
 		if err != nil {
@@ -431,532 +445,4 @@ func parseRoles(rolesStr string, headless bool) map[string]bool {
 		log.Fatal("mercury-node: no valid roles specified")
 	}
 	return active
-}
-
-// splitTrimmed splits a comma-separated string and trims whitespace from each element.
-func splitTrimmed(s string) []string {
-	parts := strings.Split(s, ",")
-	var result []string
-	for _, p := range parts {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			result = append(result, p)
-		}
-	}
-	return result
-}
-
-// startReplicator initializes the replicator role: sets capacity and pins
-// any stores specified via --stores.
-func startReplicator(sdk *mercury.MercurySDK, storesFlag string, capacityMB uint64) {
-	log.Printf("mercury-node: [replicator] starting, capacity=%dMB", capacityMB)
-
-	sdk.Replication.SetCapacity(capacityMB)
-
-	if storesFlag == "" {
-		log.Printf("mercury-node: [replicator] no --stores specified, will accept ad-hoc pin requests")
-		return
-	}
-
-	pubkeys := splitTrimmed(storesFlag)
-	log.Printf("mercury-node: [replicator] pinning %d stores", len(pubkeys))
-
-	for _, pkHex := range pubkeys {
-		pkBytes, err := hex.DecodeString(pkHex)
-		if err != nil {
-			log.Printf("mercury-node: [replicator] invalid pubkey hex %q: %v", pkHex, err)
-			continue
-		}
-
-		// Create a minimal StoreRoot for the initial pin. The replication manager
-		// will sync the full root from the network once connected.
-		storeRoot := store.StoreRoot{
-			OwnerPubKey: pkBytes,
-			Version:     0,
-			Timestamp:   time.Now(),
-		}
-
-		ctx := context.Background()
-		if err := sdk.Replication.Replicate(ctx, storeRoot); err != nil {
-			log.Printf("mercury-node: [replicator] pin store %s: %v", pkHex[:16]+"...", err)
-			continue
-		}
-		log.Printf("mercury-node: [replicator] pinned store %s", pkHex[:16]+"...")
-	}
-}
-
-// startArbitrator registers this node as an arbitrator in the Plutus registry
-// and sets up the Mercury arbitrator profile.
-func startArbitrator(sdk *mercury.MercurySDK, specsStr, langsStr string) {
-	specs := splitTrimmed(specsStr)
-	langs := splitTrimmed(langsStr)
-
-	log.Printf("mercury-node: [arbitrator] starting, specs=%v langs=%v", specs, langs)
-
-	profile := arbitration.MercuryArbitratorProfile{
-		PlutusPubKey:    sdk.PublicKey(),
-		Specializations: specs,
-		Languages:       langs,
-		ResponseTime:    24 * time.Hour,
-		MaxConcurrent:   10,
-	}
-
-	if err := sdk.Arbitration.RegisterAsArbitrator(profile); err != nil {
-		log.Printf("mercury-node: [arbitrator] registration failed: %v", err)
-		log.Printf("mercury-node: [arbitrator] ensure this key is registered in Plutus first")
-		return
-	}
-
-	log.Printf("mercury-node: [arbitrator] registered as arbitrator")
-}
-
-// httpRPCTransport implements plutusevm.MeshTransport over direct HTTPS
-// JSON-RPC. Used only by the balance-witness role — normal Plutus clients go
-// through the witness mesh. Each chain maps to one rpcURL; the transport
-// ignores the chainID arg on a per-instance basis (each instance is already
-// bound to its chain).
-type httpRPCTransport struct {
-	rpcURL string
-	client *http.Client
-	id     atomic.Uint64
-}
-
-func newHTTPRPCTransport(rpcURL string) *httpRPCTransport {
-	return &httpRPCTransport{
-		rpcURL: rpcURL,
-		client: &http.Client{Timeout: 10 * time.Second},
-	}
-}
-
-func (t *httpRPCTransport) SendRPC(ctx context.Context, chainID string, method string, params []byte) (json.RawMessage, error) {
-	if len(params) == 0 {
-		params = []byte("[]")
-	}
-	body, err := json.Marshal(map[string]interface{}{
-		"jsonrpc": "2.0",
-		"method":  method,
-		"params":  json.RawMessage(params),
-		"id":      t.id.Add(1),
-	})
-	if err != nil {
-		return nil, err
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.rpcURL, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := t.client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	// The body is read whole below or its read error returned; a close error
-	// after that changes nothing the caller gets.
-	defer func() { _ = resp.Body.Close() }()
-	raw, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("rpc HTTP %d: %s", resp.StatusCode, string(raw))
-	}
-	var env struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Code    int    `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal(raw, &env); err != nil {
-		return nil, fmt.Errorf("rpc decode: %w", err)
-	}
-	if env.Error != nil {
-		return nil, fmt.Errorf("rpc error %d: %s", env.Error.Code, env.Error.Message)
-	}
-	return env.Result, nil
-}
-
-// startBalanceWitness registers ChainBalanceProviders for every chain the user
-// supplied an RPC URL for, then runs the BalanceVerifier in witness mode.
-//
-// Costs (an estimate for one witness):
-//   - 1 vCPU / 2 GB VPS: ~$5/mo
-//   - Polygon RPC (Alchemy free): $0
-//   - Ethereum archive RPC: $49/mo for Growth tier, or ~$200/mo self-hosted
-//   - Blockstream Esplora: $0
-//
-// A Polygon+BTC witness can run free-tier indefinitely.
-// btcBalanceOptions captures all BTC-backend-selection flags so the
-// startBalanceWitness signature doesn't keep growing unboundedly as more BTC
-// backends are added.
-type btcBalanceOptions struct {
-	Mode        string   // "esplora" | "neutrino"
-	EsploraURL  string   // used when Mode=="esplora"
-	DataDir     string   // neutrino header/filter DB root (overrides DefaultDir)
-	DefaultDir  string   // fallback when DataDir is empty
-	Network     string   // bitcoin|testnet|regtest|signet
-	Peers       []string // empty → DNS seeds
-	BirthHeight int32    // earliest block to scan for address activity
-}
-
-func startBalanceWitness(ctx context.Context, sdk *mercury.MercurySDK, rpcURLs map[string]string, btcOpts btcBalanceOptions, evmMode string, evmQuorum int, evmTimeout time.Duration) {
-	if sdk.Commerce == nil || sdk.Commerce.BalanceVerifier == nil {
-		log.Printf("mercury-node: [balance-witness] plutus BalanceVerifier not available, skipping")
-		return
-	}
-	verifier := sdk.Commerce.BalanceVerifier
-
-	registered := []string{}
-	switch evmMode {
-	case "multi":
-		// Public-RPC quorum mode. Per chain, wrap every default endpoint in a
-		// local httpRPCTransport and hand the bundle to
-		// MultiRPCBalanceProvider. Operators with chain-specific overrides
-		// (e.g. a private Alchemy URL) can still use --rpc-<chain> in single
-		// mode; mixed mode is deliberately not supported — pick one trust
-		// model per witness.
-		for _, chainID := range []string{"ethereum", "polygon", "arbitrum", "bsc"} {
-			specs := plutusevm.DefaultEndpointsFor(chainID)
-			if len(specs) == 0 {
-				log.Printf("mercury-node: [balance-witness] no default endpoints for %s, skipping", chainID)
-				continue
-			}
-			endpoints := make([]plutusevm.RPCEndpoint, 0, len(specs))
-			for _, s := range specs {
-				endpoints = append(endpoints, plutusevm.RPCEndpoint{
-					Name:           s.Name,
-					Transport:      newHTTPRPCTransport(s.RPCURL),
-					ChainID:        s.ChainID,
-					NativeDecimals: 18,
-				})
-			}
-			provider, err := plutusevm.NewMultiRPCBalanceProvider(endpoints, evmQuorum, evmTimeout, chainID)
-			if err != nil {
-				log.Printf("mercury-node: [balance-witness] %s multi-rpc: %v", chainID, err)
-				continue
-			}
-			verifier.RegisterProvider(chainID, provider)
-			registered = append(registered, fmt.Sprintf("%s(multi %d/%d)", chainID, provider.Quorum(), provider.EndpointCount()))
-		}
-	default: // "single" (and anything unknown)
-		if evmMode != "single" {
-			log.Printf("mercury-node: [balance-witness] unknown --evm-balance-mode=%q, falling back to single", evmMode)
-		}
-		for chainID, url := range rpcURLs {
-			if url == "" {
-				continue
-			}
-			transport := newHTTPRPCTransport(url)
-			client, err := plutusevm.NewEVMClient(transport, chainID)
-			if err != nil {
-				log.Printf("mercury-node: [balance-witness] %s: %v", chainID, err)
-				continue
-			}
-			provider, err := plutusevm.NewEVMBalanceProvider(client, 18)
-			if err != nil {
-				log.Printf("mercury-node: [balance-witness] %s provider: %v", chainID, err)
-				continue
-			}
-			verifier.RegisterProvider(chainID, provider)
-			registered = append(registered, chainID)
-		}
-	}
-
-	switch btcOpts.Mode {
-	case "neutrino":
-		neutrinoDir := btcOpts.DataDir
-		if neutrinoDir == "" {
-			neutrinoDir = filepath.Join(btcOpts.DefaultDir, "neutrino")
-		}
-		if err := os.MkdirAll(neutrinoDir, 0o755); err != nil {
-			log.Printf("mercury-node: [balance-witness] create neutrino dir: %v — falling back to esplora", err)
-			btcProvider := plutusbtc.NewEsploraBalanceProvider(btcOpts.EsploraURL, nil)
-			verifier.RegisterProvider("bitcoin", btcProvider)
-			registered = append(registered, "bitcoin(esplora-fallback)")
-			break
-		}
-		np, err := plutusbtc.NewNeutrinoBalanceProvider(neutrinoDir, btcOpts.Network, btcOpts.Peers, btcOpts.BirthHeight)
-		if err != nil {
-			log.Printf("mercury-node: [balance-witness] neutrino init failed: %v — falling back to esplora", err)
-			btcProvider := plutusbtc.NewEsploraBalanceProvider(btcOpts.EsploraURL, nil)
-			verifier.RegisterProvider("bitcoin", btcProvider)
-			registered = append(registered, "bitcoin(esplora-fallback)")
-			break
-		}
-		if err := np.Start(ctx); err != nil {
-			log.Printf("mercury-node: [balance-witness] neutrino start failed: %v — falling back to esplora", err)
-			_ = np.Stop()
-			btcProvider := plutusbtc.NewEsploraBalanceProvider(btcOpts.EsploraURL, nil)
-			verifier.RegisterProvider("bitcoin", btcProvider)
-			registered = append(registered, "bitcoin(esplora-fallback)")
-			break
-		}
-		verifier.RegisterProvider("bitcoin", np)
-		registered = append(registered, fmt.Sprintf("bitcoin(neutrino net=%s birth=%d)", btcOpts.Network, btcOpts.BirthHeight))
-		// Shutdown on ctx cancel.
-		go func() {
-			<-ctx.Done()
-			if err := np.Stop(); err != nil {
-				log.Printf("mercury-node: [balance-witness] neutrino stop: %v", err)
-			}
-		}()
-	default:
-		if btcOpts.Mode != "" && btcOpts.Mode != "esplora" {
-			log.Printf("mercury-node: [balance-witness] unknown --btc-mode=%q, defaulting to esplora", btcOpts.Mode)
-		}
-		btcProvider := plutusbtc.NewEsploraBalanceProvider(btcOpts.EsploraURL, nil)
-		verifier.RegisterProvider("bitcoin", btcProvider)
-		registered = append(registered, "bitcoin")
-	}
-
-	log.Printf("mercury-node: [balance-witness] starting, chains=%v", registered)
-	go func() {
-		if err := verifier.Run(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("mercury-node: [balance-witness] stopped: %v", err)
-		}
-	}()
-	_ = plutuswitness.BalancePolicy // referenced to document default quorum
-}
-
-// feeDistributorOptions bundles the --distribute-witness-fees CLI flags so
-// startFeeDistributor's signature stays compact.
-type feeDistributorOptions struct {
-	Window            time.Duration
-	UseMulticall3     bool
-	MinPayoutDec      string
-	MaintainerWallets map[string]maintainerWalletEntry
-}
-
-// maintainerWalletEntry mirrors the mesh_embed MaintainerWalletConfig shape:
-// an on-chain address, an encrypted-keyfile path, and the env var holding
-// the passphrase for that keyfile. Defined locally so mercury-node does not
-// depend on the ORBTR agent package.
-type maintainerWalletEntry struct {
-	Address       string `toml:"address"`
-	KeyPath       string `toml:"key_path"`
-	PassphraseEnv string `toml:"passphrase_env"`
-}
-
-// maintainerWalletFlag implements flag.Value so --maintainer-wallet can be
-// repeated on the command line. Each call appends one spec of the form
-// "chainID:address:keypath:passenv".
-type maintainerWalletFlag struct {
-	specs []string
-}
-
-func newMaintainerWalletFlag() *maintainerWalletFlag { return &maintainerWalletFlag{} }
-
-func (f *maintainerWalletFlag) String() string { return strings.Join(f.specs, ",") }
-
-func (f *maintainerWalletFlag) Set(s string) error {
-	if s == "" {
-		return fmt.Errorf("empty maintainer-wallet spec")
-	}
-	f.specs = append(f.specs, s)
-	return nil
-}
-
-// loadMaintainerWallets resolves the final per-chain wallet map from the
-// repeated --maintainer-wallet CLI specs. Format per spec:
-//
-//	chainID|address|keypath[|passenv]
-//
-// passenv is optional; if omitted, the keyfile is treated as unencrypted
-// (matching wallet.PassphraseFromEnv semantics when the env var is unset).
-// The '|' delimiter is chosen deliberately so Windows keyfile paths with
-// a drive letter (C:\path\to\key.json) pass through intact — a ':'
-// delimiter would shred them at the drive-letter colon.
-//
-// For richer config (e.g. per-chain witness capabilities), operators should
-// run the ORBTR agent with its mesh_embed TOML config instead — this helper
-// deliberately keeps the mercury-node surface minimal.
-func loadMaintainerWallets(cliSpecs []string) (map[string]maintainerWalletEntry, error) {
-	out := map[string]maintainerWalletEntry{}
-	for _, spec := range cliSpecs {
-		parts := strings.SplitN(spec, "|", 4)
-		if len(parts) < 3 {
-			return nil, fmt.Errorf("invalid --maintainer-wallet %q (need chainID|address|keypath[|passenv])", spec)
-		}
-		chainID := strings.ToLower(strings.TrimSpace(parts[0]))
-		if chainID == "" {
-			return nil, fmt.Errorf("invalid --maintainer-wallet %q: empty chain ID", spec)
-		}
-		entry := maintainerWalletEntry{
-			Address: strings.TrimSpace(parts[1]),
-			KeyPath: strings.TrimSpace(parts[2]),
-		}
-		if len(parts) == 4 {
-			entry.PassphraseEnv = strings.TrimSpace(parts[3])
-		}
-		out[chainID] = entry
-	}
-	return out, nil
-}
-
-// startFeeDistributor boots the WitnessFeeDistributor on a ticker goroutine.
-//
-// SIGNER-KEY ARCHITECTURAL NOTE (for the deployment guide):
-//
-// The fee-distribution signer is a SEPARATE key from the Offline Root (OR) /
-// Platform Key (PK) that signs protocol attestations and adapter descriptors.
-// It is a hot-wallet key with custody of the maintainer pool balance only.
-// Compromise of this key allows an attacker to steal at most one distribution
-// window's worth of accumulated witness fees (typically 24h of fees), NOT the
-// protocol's trust chain. Operators SHOULD:
-//
-//   - Rotate the fee-distribution signer on a regular cadence (monthly).
-//   - Cap the pool balance by sweeping excess to cold storage.
-//   - Store the key in an HSM or encrypted-at-rest secret manager, never on
-//     disk as plaintext.
-//   - Never reuse the OR/PK for this role; doing so elevates a hot-wallet
-//     compromise into a protocol-wide trust compromise.
-//
-// This startup helper logs a warning when the signer key path is empty so
-// operators cannot silently run the distributor in a no-op state.
-func startFeeDistributor(ctx context.Context, sdk *mercury.MercurySDK, opts feeDistributorOptions) {
-	if sdk.Commerce == nil {
-		log.Printf("mercury-node: [fee-distributor] plutus SDK not available, skipping")
-		return
-	}
-	if len(opts.MaintainerWallets) == 0 {
-		log.Printf("mercury-node: [fee-distributor] WARNING: no --maintainer-wallet / --maintainer-wallets-config supplied; distributor will not start")
-		return
-	}
-
-	keyFiles := map[string]string{}
-	passphrases := map[string][]byte{}
-	payoutAddresses := map[string]string{}
-	for chainID, w := range opts.MaintainerWallets {
-		if w.Address == "" {
-			log.Printf("mercury-node: [fee-distributor] %s: empty address, skipping", chainID)
-			continue
-		}
-		payoutAddresses[chainID] = w.Address
-		if w.KeyPath == "" {
-			log.Printf("mercury-node: [fee-distributor] %s: no key_path, signing disabled for this chain", chainID)
-			continue
-		}
-		keyFiles[chainID] = w.KeyPath
-		if w.PassphraseEnv != "" {
-			pw, err := plutuswallet.PassphraseFromEnv(w.PassphraseEnv)
-			if err != nil {
-				log.Printf("mercury-node: [fee-distributor] %s: passphrase load: %v", chainID, err)
-				continue
-			}
-			passphrases[chainID] = pw
-		} else {
-			passphrases[chainID] = nil
-		}
-	}
-	if len(keyFiles) == 0 {
-		log.Printf("mercury-node: [fee-distributor] no chains have signing keys configured; distributor will not start")
-		return
-	}
-
-	signer, err := plutuswitness.NewWalletSigner(plutuswitness.WalletSignerConfig{
-		KeyFiles:    keyFiles,
-		Passphrases: passphrases,
-	})
-	if err != nil {
-		log.Printf("mercury-node: [fee-distributor] construct wallet signer: %v", err)
-		return
-	}
-
-	// EVM envelope finalizer — the clients map is empty: no live EVM client
-	// (a Portal Network light client or a go-ethereum RPC client) is wired,
-	// so EVM payouts are not finalized here.
-	finalizer := &plutuswitness.EVMEnvelopeFinalizer{
-		Clients: map[string]plutuswitness.EVMChainClient{},
-	}
-	finalizingSigner := &plutuswitness.FinalizingSigner{
-		Inner:     signer,
-		Finalizer: finalizer,
-	}
-
-	// Parse the dust threshold (decimal big integer in smallest chain units).
-	minPayout := new(big.Int)
-	if opts.MinPayoutDec != "" {
-		if _, ok := minPayout.SetString(opts.MinPayoutDec, 10); !ok {
-			log.Printf("mercury-node: [fee-distributor] invalid --fee-distribution-min-payout %q, using zero", opts.MinPayoutDec)
-			minPayout = new(big.Int)
-		}
-	}
-
-	distributor, err := sdk.Commerce.NewFeeDistributor(plutus.FeeDistributorHelperConfig{
-		PayoutAddresses: payoutAddresses,
-		Signer:          finalizingSigner,
-		Window:          opts.Window,
-		UseMulticall3:   opts.UseMulticall3,
-		MinPayout:       minPayout,
-	})
-	if err != nil {
-		log.Printf("mercury-node: [fee-distributor] construct distributor: %v", err)
-		return
-	}
-
-	log.Printf("mercury-node: [fee-distributor] starting: window=%s multicall3=%v min-payout=%s chains=%v",
-		opts.Window, opts.UseMulticall3, opts.MinPayoutDec, payoutAddresses)
-
-	// Run every window unconditionally — mercury-node has no ORBTR-style
-	// resource governor and is expected to be a dedicated node. The
-	// distributor's own idempotency (dedupe by round ID) protects against
-	// duplicate rounds if the process is restarted.
-	go func() {
-		if err := distributor.RunTicker(ctx); err != nil && ctx.Err() == nil {
-			log.Printf("mercury-node: [fee-distributor] ticker exited: %v", err)
-		}
-	}()
-}
-
-// startSeller enables the seller role by activating the offline manager
-// for pre-authorized order acceptance when the seller is away.
-func startSeller(sdk *mercury.MercurySDK) {
-	log.Printf("mercury-node: [seller] starting, store=%s", sdk.StoreID())
-
-	// Purge any expired commitments on startup.
-	purged := sdk.Offline.PurgeExpired()
-	if purged > 0 {
-		log.Printf("mercury-node: [seller] purged %d expired commitments", purged)
-	}
-
-	active := sdk.Offline.ActiveCommitments()
-	log.Printf("mercury-node: [seller] %d active offline commitments", len(active))
-
-	// Advertise the store on the replication directory.
-	ctx := context.Background()
-	if err := sdk.Replication.Advertise(ctx); err != nil {
-		log.Printf("mercury-node: [seller] advertise store: %v", err)
-	} else {
-		log.Printf("mercury-node: [seller] store advertised on directory")
-	}
-}
-
-// logStatus prints a periodic status summary to the log.
-func logStatus(sdk *mercury.MercurySDK, activeRoles map[string]bool) {
-	peers := sdk.Replication.PeerCount()
-	pinned := sdk.Replication.PinnedStoreIDs()
-
-	parts := []string{
-		fmt.Sprintf("peers=%d", peers),
-		fmt.Sprintf("pinned_stores=%d", len(pinned)),
-	}
-
-	if activeRoles["seller"] {
-		commitments := sdk.Offline.ActiveCommitments()
-		listings := sdk.Store.AllListings()
-		parts = append(parts,
-			fmt.Sprintf("listings=%d", len(listings)),
-			fmt.Sprintf("offline_commitments=%d", len(commitments)),
-		)
-	}
-
-	if activeRoles["arbitrator"] {
-		// Note: active cases are tracked per-profile in the arbitration service.
-		parts = append(parts, "arbitrator=active")
-	}
-
-	orders := sdk.Orders.List()
-	parts = append(parts, fmt.Sprintf("orders=%d", len(orders)))
-
-	log.Printf("mercury-node: [status] %s", strings.Join(parts, " "))
 }

@@ -10,11 +10,12 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sync"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/mercury/internal/swarmtopic"
 )
 
 const (
@@ -29,7 +30,8 @@ const (
 )
 
 // UserProfile represents a user's public identity on the Mercury marketplace.
-// Profiles are gossiped via Whisper StatefulMerge and stored locally.
+// Profiles are published into their author key's slot on the swarm node and
+// stored locally.
 type UserProfile struct {
 	PubKey    ed25519.PublicKey `json:"pubKey"`
 	Name      string            `json:"name"`
@@ -76,82 +78,39 @@ func (p *UserProfile) Verify() bool {
 	return ed25519.Verify(p.PubKey, digest, p.Signature)
 }
 
-// profileStateStore answers whisper.StateStore for the mercury.profiles
-// topic. Fingerprint, Snapshot and Delta read the service's record set,
-// which holds the encoding of exactly the profiles in the cache, so the
-// summary whisper's G2 digest compares covers every held profile's
-// content, and Delta filters on the time a profile was stored here rather
-// than its author's UpdatedAt, which whisper's per-peer watermark (the
-// local time it last selected records for that peer) cannot be compared
-// with. Apply admits through mergeProfile, the rule Set and the gossip
-// subscriber use.
-type profileStateStore struct {
-	service *ProfileService
-}
-
-// Fingerprint summarises every held profile's content; 0 when none is held.
-func (s *profileStateStore) Fingerprint() uint64 { return s.service.records.Fingerprint() }
-
-// Snapshot returns every held profile.
-func (s *profileStateStore) Snapshot() [][]byte { return s.service.records.Snapshot() }
-
-// Delta returns the profiles stored here at or after since.
-func (s *profileStateStore) Delta(since time.Time) [][]byte { return s.service.records.Delta(since) }
-
-// BucketDigest lets a fingerprint mismatch narrow to the differing buckets.
-func (s *profileStateStore) BucketDigest(buckets uint16) []uint64 {
-	return s.service.records.BucketDigest(buckets)
-}
-
-// RecordsInBuckets serves the profiles of the buckets a peer differs on.
-func (s *profileStateStore) RecordsInBuckets(buckets uint16, want []bool) [][]byte {
-	return s.service.records.RecordsInBuckets(buckets, want)
-}
-
-// Apply admits a profile a peer sent through state sync, refusing what
-// mergeProfile refuses.
-func (s *profileStateStore) Apply(data []byte) error {
-	var p UserProfile
-	if err := json.Unmarshal(data, &p); err != nil {
-		return fmt.Errorf("profile: unmarshal: %w", err)
-	}
-	return s.service.mergeProfile(&p)
-}
-
 // ProfileService manages user profiles with gossip-based replication.
-// records holds the encoding of each profile in cache under the same key,
-// written only by mergeProfile under mu, so the two never disagree.
 type ProfileService struct {
-	whisper   *whisper.Engine
+	node      swarmtopic.Node
+	subs      swarmtopic.Subscriptions
 	cache     map[string]*UserProfile // hex(pubkey) -> profile
-	records   *whisper.RecordSet      // hex(pubkey) -> encoded profile
 	following map[string]bool         // hex(pubkey) -> true if following
 	mu        sync.RWMutex
 }
 
-// NewProfileService creates a ProfileService wired to the given Whisper engine.
-// It registers the mercury.profiles StatefulMerge topic for profile gossip.
-func NewProfileService(engine *whisper.Engine) *ProfileService {
+// NewProfileService creates a ProfileService on the host's swarm node. Each
+// profile is published into its author key's slot on mercury.profiles, so a
+// node subscribing later is replayed every current profile. A nil node keeps
+// the service local.
+func NewProfileService(node swarmtopic.Node) *ProfileService {
 	ps := &ProfileService{
-		whisper:   engine,
+		node:      node,
 		cache:     make(map[string]*UserProfile),
-		records:   whisper.NewRecordSet(),
 		following: make(map[string]bool),
 	}
 
-	store := &profileStateStore{service: ps}
-
-	// Register the StatefulMerge topic for profiles
-	_ = engine.RegisterTopic(topicProfiles, whisper.TopicConfig{
-		Mode:  whisper.StatefulMerge,
-		Store: store,
-		Rumor: true,
-	})
-
-	// Subscribe for broadcast notifications
-	engine.Subscribe(topicProfiles, &profileSubscriber{service: ps})
+	// Subscribe for peers' profiles (replayed, then live).
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a service that hears nothing still works locally.
+	_ = ps.subs.Subscribe(node, topicProfiles, &profileSubscriber{service: ps})
 
 	return ps
+}
+
+// Close releases the service's subscription on the host's node, which
+// outlives the service: after Close no profile reaches it from the node. It
+// is safe to call more than once.
+func (ps *ProfileService) Close() {
+	ps.subs.Close()
 }
 
 // Set publishes a user profile. The profile must be signed and valid.
@@ -161,15 +120,14 @@ func (ps *ProfileService) Set(profile UserProfile) error {
 		return err
 	}
 
-	// Publish to gossip — mergeProfile already applied local state above,
-	// so we skip cfg.Store.Apply (that path is for the gossip receive side).
+	// Publish to gossip — mergeProfile already applied local state above.
 	data, err := json.Marshal(profile)
 	if err != nil {
 		return fmt.Errorf("profile: marshal: %w", err)
 	}
 
-	// Broadcast to peers via Whisper.
-	if err := ps.whisper.Publish(topicProfiles, data); err != nil {
+	// Publish into the author key's slot for peers.
+	if err := swarmtopic.Publish(ps.node, topicProfiles, hex.EncodeToString(profile.PubKey), data); err != nil && !errors.Is(err, swarmtopic.ErrNoNode) {
 		return fmt.Errorf("profile: publish: %w", err)
 	}
 
@@ -255,14 +213,14 @@ func (ps *ProfileService) CachedProfiles() int {
 	return len(ps.cache)
 }
 
-// mergeProfile admits one profile, from Set, from gossip
-// (profileSubscriber.OnBroadcast) or from state sync
-// (profileStateStore.Apply), under one rule, so a peer cannot place on one
-// path a profile another refuses: validateProfile's checks, then the later
+// mergeProfile admits one profile, from Set or from gossip
+// (profileSubscriber.OnBroadcast, which also hands it every profile the node
+// replays or repairs), under one rule, so a peer cannot place on one path a
+// profile another refuses: validateProfile's checks, then the later
 // UpdatedAt of the same author wins. Two versions with the same UpdatedAt
 // are settled by the greater signature, so every node keeps the same one
-// and the content fingerprints whisper compares can agree. A profile no
-// newer than the one held is not an error.
+// whatever order they arrived in. A profile no newer than the one held is not
+// an error.
 func (ps *ProfileService) mergeProfile(p *UserProfile) error {
 	if err := validateProfile(p); err != nil {
 		return err
@@ -276,12 +234,7 @@ func (ps *ProfileService) mergeProfile(p *UserProfile) error {
 		return nil
 	}
 	cp := *p
-	data, err := json.Marshal(&cp)
-	if err != nil {
-		return fmt.Errorf("profile: marshal: %w", err)
-	}
 	ps.cache[key] = &cp
-	ps.records.Put(key, data)
 	return nil
 }
 
@@ -320,12 +273,12 @@ func validateProfile(p *UserProfile) error {
 	return nil
 }
 
-// profileSubscriber implements whisper.Subscriber for profile gossip.
+// profileSubscriber implements swarmtopic.Receiver for profile gossip.
 type profileSubscriber struct {
 	service *ProfileService
 }
 
-// OnBroadcast implements whisper.Subscriber. A refused profile is dropped:
+// OnBroadcast implements swarmtopic.Receiver. A refused profile is dropped:
 // gossip is best-effort.
 func (s *profileSubscriber) OnBroadcast(topic string, from string, payload []byte) {
 	var p UserProfile

@@ -13,7 +13,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/mercury/internal/swarmtopic"
 )
 
 const (
@@ -91,32 +91,37 @@ func (r *ContentReport) Verify() bool {
 }
 
 // ModerationService tracks content reports and provides client-side filtering.
-// Reports are gossiped via Whisper BroadcastOnly topic and stored locally.
+// Reports are broadcast on the swarm node and stored locally.
 // Clients choose their own threshold for auto-hiding reported content.
 type ModerationService struct {
-	whisper       *whisper.Engine
+	node          swarmtopic.Node
+	subs          swarmtopic.Subscriptions
 	reports       map[string][]ContentReport // contentID -> reports
 	hideThreshold int
 	mu            sync.RWMutex
 }
 
-// NewModerationService creates a ModerationService wired to the given Whisper engine.
-func NewModerationService(engine *whisper.Engine) *ModerationService {
+// NewModerationService creates a ModerationService on the host's swarm node.
+// A nil node keeps the service local.
+func NewModerationService(node swarmtopic.Node) *ModerationService {
 	ms := &ModerationService{
-		whisper:       engine,
+		node:          node,
 		reports:       make(map[string][]ContentReport),
 		hideThreshold: defaultHideThreshold,
 	}
 
-	// Register the BroadcastOnly topic for reports
-	_ = engine.RegisterTopic(topicReports, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-		TTL:  30 * 24 * time.Hour, // reports expire after 30 days
-	})
-
-	engine.Subscribe(topicReports, &reportSubscriber{service: ms})
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a service that hears nothing still works locally.
+	_ = ms.subs.Subscribe(node, topicReports, &reportSubscriber{service: ms})
 
 	return ms
+}
+
+// Close releases the service's subscription on the host's node, which
+// outlives the service: after Close no report reaches it from the node. It is
+// safe to call more than once.
+func (ms *ModerationService) Close() {
+	ms.subs.Close()
 }
 
 // SetHideThreshold configures the number of reports needed before content
@@ -141,7 +146,7 @@ func (ms *ModerationService) Report(report ContentReport) error {
 		return fmt.Errorf("moderation: marshal report: %w", err)
 	}
 
-	if err := ms.whisper.Publish(topicReports, payload); err != nil {
+	if err := swarmtopic.Broadcast(ms.node, topicReports, payload); err != nil {
 		return fmt.Errorf("moderation: publish report: %w", err)
 	}
 
@@ -238,12 +243,12 @@ func validateReport(r *ContentReport) error {
 	return nil
 }
 
-// reportSubscriber implements whisper.Subscriber for content reports.
+// reportSubscriber implements swarmtopic.Receiver for content reports.
 type reportSubscriber struct {
 	service *ModerationService
 }
 
-// OnBroadcast implements whisper.Subscriber.
+// OnBroadcast implements swarmtopic.Receiver.
 func (s *reportSubscriber) OnBroadcast(topic string, from string, payload []byte) {
 	var report ContentReport
 	if err := json.Unmarshal(payload, &report); err != nil {

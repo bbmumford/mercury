@@ -99,6 +99,7 @@ func (sm *StoreManager) AddListing(l *Listing) error {
 	sm.setField(l.ID, "shippingOpts", l.ShippingOpts)
 	sm.setField(l.ID, "digital", l.Digital)
 	sm.setField(l.ID, "digitalCID", l.DigitalCID)
+	sm.setField(l.ID, "pinTerms", l.Pinning)
 	sm.setField(l.ID, "createdAt", l.CreatedAt.UnixMilli())
 	sm.setField(l.ID, "updatedAt", l.UpdatedAt.UnixMilli())
 
@@ -160,6 +161,9 @@ func (sm *StoreManager) UpdateListing(l *Listing) error {
 	if l.DigitalCID != "" {
 		sm.setField(l.ID, "digitalCID", l.DigitalCID)
 	}
+	if l.Pinning != (PinTerms{}) {
+		sm.setField(l.ID, "pinTerms", l.Pinning)
+	}
 
 	now := time.Now()
 	sm.setField(l.ID, "updatedAt", now.UnixMilli())
@@ -218,6 +222,7 @@ func (sm *StoreManager) getListing(listingID string) (*Listing, error) {
 		{"shippingOpts", &l.ShippingOpts},
 		{"digital", &l.Digital},
 		{"digitalCID", &l.DigitalCID},
+		{"pinTerms", &l.Pinning},
 	} {
 		if v, ok := sm.lwwMap.Get(fieldKey(listingID, f.name)); ok {
 			if err := unmarshalField(v, f.target); err != nil {

@@ -24,8 +24,6 @@ import (
 	minerva_identity "github.com/bbmumford/minerva/identity"
 	minerva_messaging "github.com/bbmumford/minerva/messaging"
 	minerva_sdk "github.com/bbmumford/minerva/sdk"
-
-	"github.com/bbmumford/whisper"
 )
 
 // Config configures the MercurySDK at creation time.
@@ -38,6 +36,13 @@ type Config struct {
 
 	// PlutusConfig configures the Plutus commerce layer (wallet, escrow, witnesses).
 	PlutusConfig plutus.Config
+
+	// Swarm is the swarm node the host composes; minerva, plutus and every
+	// mercury service carry their topics on it, so the marketplace is one
+	// node on the mesh. PlutusConfig.Node, when nil, takes it. Nil keeps the
+	// SDK local: services hold their own state, messaging runs over an
+	// in-process bus and nothing reaches a peer.
+	Swarm plutus.Node
 
 	// StoreOwnerKey is the Ed25519 private key for the local store owner.
 	// If nil, a new keypair is generated.
@@ -72,8 +77,8 @@ type Config struct {
 //     and cold `ledger.BlobStore` tiers — blob persistence is ALREADY a
 //     ledger.BlobStore; there is no separate wiring for Mercury to add.
 //   - Signed records (StoreAd, OrderIntent, DisputeCase, ArbitratorRuling)
-//     are signed by Plutus-managed Ed25519 keys and transported by Whisper
-//     on typed topics; CRDT conflict resolution happens inside Minerva.
+//     are signed by Plutus-managed Ed25519 keys and transported on the
+//     host's swarm node on typed topics; CRDT conflict resolution happens inside Minerva.
 //   - Evidence/media blobs are hash-anchored on the containing record and
 //     transported over Aether BULK streams — the raw bytes live in the
 //     Minerva blob tier that composes ledger.BlobStore, so no additional
@@ -128,8 +133,8 @@ type MercurySDK struct {
 	Announcer        *discovery.Announcer
 	AnnounceResolver *discovery.AnnounceResolver
 
-	// Infrastructure
-	Engine *whisper.Engine
+	// Infrastructure: the host's swarm node (nil when the SDK is local).
+	Swarm plutus.Node
 }
 
 // New creates and wires a fully initialized MercurySDK from the given config.
@@ -155,15 +160,18 @@ func New(config Config) (*MercurySDK, error) {
 	// --- Plutus layer ---
 
 	plutusCfg := config.PlutusConfig
+	if plutusCfg.Node == nil {
+		plutusCfg.Node = config.Swarm
+	}
 	plutusSDK, err := plutus.New(plutusCfg)
 	if err != nil {
 		return nil, fmt.Errorf("mercury: init plutus: %w", err)
 	}
 	sdk.Commerce = plutusSDK
 
-	// Share the Whisper engine from Plutus for gossip consistency.
-	sdk.Engine = plutusSDK.Engine
-	sdk.Node.SetWhisperEngine(sdk.Engine)
+	// One swarm node for minerva, plutus and mercury.
+	sdk.Swarm = plutusSDK.Node
+	sdk.Node.SetSwarmNode(sdk.Swarm)
 
 	// --- Store ---
 
@@ -191,7 +199,7 @@ func New(config Config) (*MercurySDK, error) {
 
 	// --- Replication ---
 
-	sdk.Replication = store.NewReplicationManager(sdk.Store, sdk.Engine)
+	sdk.Replication = store.NewReplicationManager(sdk.Store, sdk.Swarm)
 	sdk.Replication.SetReplicatorIdentity(storeOwnerPub, storeOwnerKey)
 
 	if err := sdk.Replication.RegisterTopics(); err != nil {
@@ -215,14 +223,14 @@ func New(config Config) (*MercurySDK, error) {
 
 	sdk.Arbitration = arbitration.NewArbitrationService(
 		plutusSDK.ArbitratorRegistry,
-		sdk.Engine,
+		sdk.Swarm,
 	)
 	sdk.Disputes = arbitration.NewDisputeManager(sdk.Arbitration)
 	sdk.Settlement.SetDisputeCases(sdk.Disputes)
 
 	// --- Discovery ---
 
-	sdk.Categories = discovery.NewCategoryManager(sdk.Engine)
+	sdk.Categories = discovery.NewCategoryManager(sdk.Swarm)
 	sdk.Search = discovery.NewSearchIndex()
 
 	// Subscribe to configured categories.
@@ -235,9 +243,9 @@ func New(config Config) (*MercurySDK, error) {
 
 	// --- Messaging ---
 	//
-	// Construct Minerva's Messenger over a WhisperTransport that shares the
-	// Plutus-owned Whisper engine, so every Mercury subsystem observes the
-	// same gossip fan-out. The identity is derived from the store owner key
+	// Construct Minerva's Messenger over a swarm transport on the shared
+	// node, so every Mercury subsystem observes the same gossip fan-out; a
+	// local SDK uses an in-process bus. The identity is derived from the store owner key
 	// (ed25519) so message signatures verify against the store owner's
 	// public key on the wire. Register the observability hook so every
 	// Conversation.Send counts in the MessagingSentCount metric, which keeps
@@ -249,7 +257,10 @@ func New(config Config) (*MercurySDK, error) {
 			PrivateKey: storeOwnerKey,
 		},
 	}
-	minervaTrans := minerva_messaging.NewWhisperTransport(sdk.Engine)
+	var minervaTrans minerva_messaging.Transport = minerva_messaging.NewLocalBus()
+	if sdk.Swarm != nil {
+		minervaTrans = minerva_sdk.NewSwarmTransport(sdk.Swarm)
+	}
 	messenger, err := minerva_messaging.NewMessenger(minervaIdent, minervaTrans)
 	if err != nil {
 		return nil, fmt.Errorf("mercury: init messenger: %w", err)
@@ -266,15 +277,15 @@ func New(config Config) (*MercurySDK, error) {
 
 	// --- Profiles ---
 
-	sdk.Profiles = profile.NewProfileService(sdk.Engine)
+	sdk.Profiles = profile.NewProfileService(sdk.Swarm)
 
 	// --- Moderation ---
 
-	sdk.Moderation = moderation.NewModerationService(sdk.Engine)
+	sdk.Moderation = moderation.NewModerationService(sdk.Swarm)
 
 	// --- Reviews & Reputation ---
 
-	sdk.Reviews = reputation.NewReviewService(sdk.Engine)
+	sdk.Reviews = reputation.NewReviewService(sdk.Swarm)
 	sdk.Reputation = reputation.NewMercuryReputation(
 		plutusSDK.ReputationService,
 		sdk.Reviews,
@@ -297,7 +308,7 @@ func New(config Config) (*MercurySDK, error) {
 
 	// --- Announce Resolver (always active — receives peer announcements) ---
 
-	sdk.AnnounceResolver = discovery.NewAnnounceResolver(sdk.Engine)
+	sdk.AnnounceResolver = discovery.NewAnnounceResolver(sdk.Swarm)
 
 	// --- Announcer (only if custom addresses or DNS records are configured) ---
 
@@ -306,7 +317,7 @@ func New(config Config) (*MercurySDK, error) {
 
 		annCfg := *config.AnnounceConfig
 		annCfg.NodePubKey = storeOwnerPub
-		sdk.Announcer = discovery.NewAnnouncer(annCfg, sdk.Engine, storeOwnerKey)
+		sdk.Announcer = discovery.NewAnnouncer(annCfg, sdk.Swarm, storeOwnerKey)
 
 		// Wire announce addresses into replication so StoreAds include them.
 		sdk.Replication.SetAnnounceAddresses(config.AnnounceConfig.Addresses)
@@ -326,7 +337,10 @@ func (s *MercurySDK) Start(ctx context.Context) {
 
 // Stop halts Mercury-owned background loops started by Start. It also
 // tears down the Messenger, closing every open conversation / broadcast /
-// presence / receipt channel. Stop is idempotent.
+// presence / receipt channel, and releases every service's subscriptions on
+// the host's swarm node, which outlives the SDK, its plutus SDK's included:
+// after Stop nothing reaches the SDK from the node, and an SDK built again on
+// the same node holds the only subscriptions. Stop is idempotent.
 func (s *MercurySDK) Stop() {
 	if s.Arbitration != nil {
 		s.Arbitration.StopLivenessLoop()
@@ -334,6 +348,25 @@ func (s *MercurySDK) Stop() {
 	if s.Messenger != nil {
 		_ = s.Messenger.Close()
 	}
+	if s.Replication != nil {
+		s.Replication.Close()
+	}
+	if s.Categories != nil {
+		s.Categories.Close()
+	}
+	if s.Profiles != nil {
+		s.Profiles.Close()
+	}
+	if s.Moderation != nil {
+		s.Moderation.Close()
+	}
+	if s.Reviews != nil {
+		s.Reviews.Close()
+	}
+	if s.AnnounceResolver != nil {
+		s.AnnounceResolver.Stop()
+	}
+	s.Commerce.StopServices()
 }
 
 // PublicKey returns the store owner's Ed25519 public key.

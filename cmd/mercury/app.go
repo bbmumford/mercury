@@ -20,6 +20,7 @@ import (
 
 	mercury "github.com/bbmumford/mercury"
 	meshruntime "github.com/bbmumford/mercury/runtime/mesh"
+	minerva_sdk "github.com/bbmumford/minerva/sdk"
 	plutus "github.com/bbmumford/plutus"
 
 	minerva_messaging "github.com/bbmumford/minerva/messaging"
@@ -72,6 +73,10 @@ type App struct {
 	// Status() accessor to the frontend so the UI can show "I'm
 	// seeding X pieces, witnessing BTC, etc." See GetMeshStatus.
 	mesh *meshruntime.Runtime
+
+	// relay is the session with the relay host the app's swarm node is
+	// composed over (MeshSettings.RelayURL); the marketplace runs on its node.
+	relay *minerva_sdk.RelaySession
 }
 
 // MeshSettings captures the desktop-runtime subset of
@@ -87,6 +92,11 @@ type App struct {
 // reads them when the app starts, so a change takes effect at the next
 // start.
 type MeshSettings struct {
+	// RelayURL is the ws:// or wss:// URL of the relay host the app joins
+	// the mesh through; its node carries the marketplace. Empty starts no
+	// marketplace: it would reach no peer.
+	RelayURL string `json:"relayUrl,omitempty"`
+
 	Enabled              bool `json:"enabled"`
 	EnableReplication    bool `json:"enableReplication"`
 	EnableBlobProvider   bool `json:"enableBlobProvider"`
@@ -158,10 +168,29 @@ func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
 	a.dataDir = defaultDataDir()
 
+	settings := a.loadMeshSettings()
+	if settings.RelayURL == "" {
+		log.Printf("mercury-desktop: no relay set; the marketplace starts once one is set in the mesh settings")
+		return
+	}
+	_, nodeKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		log.Printf("mercury-desktop: node key: %v", err)
+		return
+	}
+	session, err := mercury.JoinRelayNode(ctx, settings.RelayURL, nodeKey)
+	if err != nil {
+		log.Printf("mercury-desktop: %v", err)
+		return
+	}
+	a.relay = session
+
 	cfg := mercury.Config{
-		AppID:        "mercury",
-		StoreName:    "My Store",
-		PlutusConfig: plutus.Config{},
+		AppID:         "mercury",
+		StoreName:     "My Store",
+		PlutusConfig:  plutus.Config{},
+		Swarm:         session.Node(),
+		StoreOwnerKey: nodeKey,
 	}
 
 	sdk, err := mercury.New(cfg)
@@ -182,7 +211,7 @@ func (a *App) startup(ctx context.Context) {
 	// Bring up the shared mesh runtime (the desktop defaults).
 	// Errors are logged but do not abort startup — the desktop UI stays
 	// usable even when mesh participation cannot start.
-	if settings := a.loadMeshSettings(); settings.Enabled {
+	if settings.Enabled {
 		if err := a.startMeshRuntime(ctx, settings); err != nil {
 			log.Printf("mercury-desktop: [mesh] start runtime: %v", err)
 		} else {
@@ -212,6 +241,9 @@ func (a *App) shutdown(ctx context.Context) {
 
 	if err := a.sdk.Node.Stop(); err != nil {
 		log.Printf("mercury-desktop: stop minerva node: %v", err)
+	}
+	if a.relay != nil {
+		_ = a.relay.Close()
 	}
 
 	log.Printf("mercury-desktop: shutdown complete")
@@ -243,7 +275,11 @@ func (a *App) startMeshRuntime(ctx context.Context, settings MeshSettings) error
 			}
 		}
 	}
+	if a.relay == nil {
+		return fmt.Errorf("mercury-desktop: the mesh runtime needs the relay's node")
+	}
 	cfg := meshruntime.Config{
+		Node:                         a.relay.Node(),
 		EnableReplication:            settings.EnableReplication,
 		EnableBlobProvider:           settings.EnableBlobProvider,
 		EnableMessageRelay:           settings.EnableMessageRelay,

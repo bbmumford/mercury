@@ -258,9 +258,8 @@ func messageText(conv *minerva_messaging.Conversation, m minerva_messaging.Messa
 // --- Peer presence ---
 
 // getPeerPresence returns {online, lastSeen} for a peer pubkey, derived from
-// PEXManager.KnownPeers() (gossip last-seen) combined with the local
-// peerActivity map (most-recent inbound message timestamp). A peer is
-// considered online when either signal is fresher than peerOnlineWindow.
+// the local peerActivity map (most-recent inbound message timestamp). A peer
+// is considered online when it is fresher than peerOnlineWindow.
 // Mercury.getPeerPresence(pubkey) -> Promise<{online, lastSeen}>
 func (b *jsBridge) getPeerPresence(this js.Value, args []js.Value) interface{} {
 	return promiseWrapper(func() (interface{}, error) {
@@ -271,20 +270,7 @@ func (b *jsBridge) getPeerPresence(this js.Value, args []js.Value) interface{} {
 
 		var lastSeen time.Time
 
-		// PEX-manager last-seen: scan KnownPeers for an entry whose NodeID
-		// matches the requested pubkey hex.
-		if pex := b.engine.PEXManager(); pex != nil {
-			for _, e := range pex.KnownPeers() {
-				if strings.EqualFold(e.NodeID, pubHex) {
-					if e.SignedAt.After(lastSeen) {
-						lastSeen = e.SignedAt
-					}
-					break
-				}
-			}
-		}
-
-		// Whisper recent-activity tracker: most recent inbound message.
+		// Recent-activity tracker: most recent inbound message.
 		b.mu.RLock()
 		if t, ok := b.peerActivity[pubHex]; ok && t.After(lastSeen) {
 			lastSeen = t

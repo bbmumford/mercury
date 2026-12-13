@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/bbmumford/diststore/onchain"
-	"github.com/bbmumford/whisper"
 )
 
 // challengeTickInterval is how often the challenger loop wakes to roll
@@ -55,48 +54,21 @@ var onChainMissReasons = map[string]struct{}{
 	"wrong_hash":     {},
 }
 
-// whisperChallengeTransport adapts whisper.Engine.Query to the
-// onchain.ChallengeTransport contract.
-type whisperChallengeTransport struct {
-	engine *whisper.Engine
-	topic  string
-}
-
-func (t *whisperChallengeTransport) Ask(ctx context.Context, peerID string, payload []byte) ([]byte, error) {
-	if t.engine == nil {
-		return nil, errors.New("mesh: challenge transport has no engine")
-	}
-	responses, err := t.engine.Query(ctx, t.topic, payload)
-	if err != nil {
-		return nil, err
-	}
-	if len(responses) == 0 {
-		return nil, nil
-	}
-	for _, rsp := range responses {
-		if len(rsp) > 0 {
-			return rsp, nil
-		}
-	}
-	return nil, nil
-}
-
 // startProofOfStorage brings up two loops:
 //
-//  1. Responder: registers a ChallengeResponder on
-//     plutus.blob.challenge so inbound challenges get served from the
-//     local blob store.
+//  1. Responder: answers plutus.blob.challenge requests addressed to this
+//     node from the local blob store.
 //
 //  2. Challenger: periodically picks a CID from the local store and
-//     issues a stochastic challenge to a random known peer.
+//     issues a stochastic challenge, addressed to a random known holder.
 //
 // Returns an error only when a hard wiring problem prevents startup.
 func (r *Runtime) startProofOfStorage(ctx context.Context) error {
 	if r.blobStore == nil {
 		return errors.New("mesh: proof-of-storage needs an active blob store")
 	}
-	if r.plutus == nil || r.plutus.Engine == nil {
-		return errors.New("mesh: proof-of-storage needs a Whisper engine")
+	if r.plutus == nil {
+		return errors.New("mesh: proof-of-storage needs the plutus SDK")
 	}
 	if len(r.plutus.IdentityKey) == 0 {
 		return errors.New("mesh: proof-of-storage needs an identity key")
@@ -109,16 +81,22 @@ func (r *Runtime) startProofOfStorage(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if err := registerBlobTopic(r.plutus.Engine, onchain.TopicBlobChallenge, whisper.TopicConfig{
-		Mode:    whisper.RequestResponse,
-		Handler: responder,
-	}); err != nil {
+	if err := r.serveRequests(onchain.TopicBlobChallenge, responder); err != nil {
 		return err
 	}
 
-	transport := &whisperChallengeTransport{
-		engine: r.plutus.Engine,
-		topic:  onchain.TopicBlobChallenge,
+	// The challenger asks the holders pin acceptances name.
+	holders := newBlobHolders(r.plutus.PublicKey())
+	if err := r.subscribe(onchain.TopicPinAccept, holders); err != nil {
+		return err
+	}
+	r.mu.Lock()
+	r.blobHolders = holders
+	r.mu.Unlock()
+
+	transport := &challengeTransport{
+		node:  r.cfg.Node,
+		topic: onchain.TopicBlobChallenge,
 	}
 	issuer, err := onchain.NewChallengeIssuerWithPieceSource(transport, r.blobStore, onchain.ChallengeIssuerConfig{
 		IssuerPeerID:    r.peerIDOrEmpty(),
@@ -179,14 +157,15 @@ func (r *Runtime) runProofChallengerLoop(ctx context.Context, issuer *onchain.Ch
 
 // runOneChallengeTick is factored out for test-friendliness.
 func (r *Runtime) runOneChallengeTick(ctx context.Context, issuer *onchain.ChallengeIssuer, rng *rand.Rand) {
-	if r.blobRarestFirst == nil {
+	holders := r.holderRecord()
+	if holders == nil {
 		return
 	}
-	cids := r.blobRarestFirst.ActiveCIDs()
+	cids := holders.cids()
 	if len(cids) == 0 {
 		return
 	}
-	knownPeers := r.blobRarestFirst.KnownPeerCount()
+	knownPeers := holders.holderCount()
 	if knownPeers < minKnownPeersForStochastic {
 		knownPeers = minKnownPeersForStochastic
 	}
@@ -231,13 +210,15 @@ func (r *Runtime) runOneChallengeTick(ctx context.Context, issuer *onchain.Chall
 //
 //   - no EscrowClient is configured (browser/WASM, or an operator
 //     explicitly opted out),
-//   - no EscrowResolver is configured OR the resolver has no mapping
-//     for this CID (the challenger has not yet observed a pin
-//     acceptance naming an escrow address for this content),
+//   - no escrow is known for the holder that missed (the resolver, by
+//     default this node's holder record, has seen no acceptance from
+//     that holder naming an escrow for this content),
 //   - the miss reason is not in the slashable set (we don't escalate
-//     transport-level failures — the bug is likely local),
-//   - the challenger's local piece is unavailable (we must produce
-//     keccak256(piece||nonce) and can't fabricate it).
+//     transport-level failures — the bug is likely local).
+//
+// The on-chain challenge names no hash: the escrow picks a leaf of the file it
+// committed to from a later block's hash, and the holder answers with that
+// leaf and its Merkle path, so the challenger needs none of the content.
 //
 // On success, schedules an ExpireChallenge call 24h + buffer later
 // via the in-memory expireScheduler. The schedule is best-effort —
@@ -249,13 +230,14 @@ func (r *Runtime) escalateMissOnChain(ctx context.Context, cid string, res oncha
 	if r.cfg.EscrowClient == nil {
 		return
 	}
-	if r.cfg.EscrowResolver == nil {
+	resolver := r.escrowResolver()
+	if resolver == nil {
 		return
 	}
 	if _, slashable := onChainMissReasons[res.Reason]; !slashable {
 		return
 	}
-	addr, ok := r.cfg.EscrowResolver.EscrowAddressForCID(cid)
+	addr, ok := resolver.EscrowAddressFor(cid, res.PeerID)
 	if !ok || addr == "" {
 		// No known on-chain escrow for this CID (yet). Not an error —
 		// opportunistic replication without paid pinning is the common
@@ -263,40 +245,8 @@ func (r *Runtime) escalateMissOnChain(ctx context.Context, cid string, res oncha
 		return
 	}
 
-	// Reconstruct the (piece, nonce) pair so we can compute
-	// expectedHash = keccak256(piece||nonce). We have the piece
-	// locally (we issued the challenge, which requires local piece
-	// access in NewChallengeIssuerWithPieceSource's verification
-	// path) and the nonce was shipped as part of ChallengeResult's
-	// Issued/Received metadata... except ChallengeResult does NOT
-	// carry the nonce back to the caller today (see proof.go —
-	// Challenge throws the nonce away after the Whisper ask). To
-	// keep this path sound, we re-derive a FRESH pair:
-	//
-	//   - Generate a new nonce.
-	//   - Fetch the piece bytes locally.
-	//   - Compute expectedHash.
-	//
-	// This is semantically equivalent to "re-issue the challenge
-	// on-chain" — the Whisper tick just told us the replicator
-	// can't (or won't) answer, so we're now asking the SAME
-	// replicator to prove custody in front of the contract. The
-	// 24h window gives them time to pull the piece back if they
-	// evicted it in good faith.
-	piece, nonce, expectedHash, ok := r.buildOnChainChallengeInputs(ctx, cid)
-	if !ok {
-		return
-	}
-	_ = piece // kept for symmetry with ComputeOnChainExpectedHash signature
-
-	var cidHash [32]byte
-	copy(cidHash[:], keccakCIDASCII(cid))
-
-	var nonce32 [32]byte
-	copy(nonce32[:], nonce)
-
 	openCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	txHash, err := r.cfg.EscrowClient.OpenChallenge(openCtx, cidHash, nonce32, expectedHash)
+	txHash, err := r.cfg.EscrowClient.OpenChallengeAt(openCtx, addr)
 	cancel()
 	if err != nil {
 		log.Printf("mesh: proof_of_storage: openChallenge failed cid=%s addr=%s: %v",
@@ -308,45 +258,7 @@ func (r *Runtime) escalateMissOnChain(ctx context.Context, cid string, res oncha
 
 	// Schedule the expireChallenge call. In-memory scheduler; see
 	// expireScheduler docs for the persistence trade-off.
-	r.scheduleExpireChallenge(cid, cidHash)
-}
-
-// buildOnChainChallengeInputs assembles the (piece, nonce, expected)
-// triple for a fresh on-chain challenge. Returns ok=false when the
-// local piece store cannot satisfy the lookup — typically because
-// the piece has rolled off our own cache since we issued the
-// off-chain challenge.
-func (r *Runtime) buildOnChainChallengeInputs(ctx context.Context, cid string) (piece []byte, nonce []byte, expectedHash [32]byte, ok bool) {
-	if r.blobStore == nil {
-		return nil, nil, [32]byte{}, false
-	}
-	has, err := r.blobStore.Has(ctx, cid)
-	if err != nil || !has {
-		return nil, nil, [32]byte{}, false
-	}
-	p, err := r.blobStore.Get(ctx, cid)
-	if err != nil || len(p) == 0 {
-		return nil, nil, [32]byte{}, false
-	}
-	n, err := onchain.NewNonce()
-	if err != nil {
-		return nil, nil, [32]byte{}, false
-	}
-	h := onchain.ComputeOnChainExpectedHash(p, n)
-	return p, n, h, true
-}
-
-// keccakCIDASCII returns keccak256(cid) — the same value the
-// contract stores as its immutable cidHash, mirroring the helper in
-// plutus/blob.CIDHashForString but redefined here to avoid importing
-// the concrete EscrowClient implementation from this shared package
-// (mercury/runtime/mesh must remain buildable without plutus/blob
-// pulled in as a runtime dep — the user injects the concrete client
-// via Config.EscrowClient).
-func keccakCIDASCII(cid string) []byte {
-	h := newKeccak256()
-	_, _ = h.Write([]byte(cid)) // a hash's Write never returns an error
-	return h.Sum(nil)
+	r.scheduleExpireChallenge(cid, addr)
 }
 
 // scheduleExpireChallenge posts an ExpireChallenge call 24h+buffer
@@ -364,14 +276,14 @@ func keccakCIDASCII(cid string) []byte {
 // A future improvement is to persist the scheduled expirations to
 // disk (cf. the DistributionStore pattern used by fee distribution
 // in witness/persistent_distribution_store.go). Tracked as a TODO.
-func (r *Runtime) scheduleExpireChallenge(cid string, cidHash [32]byte) {
+func (r *Runtime) scheduleExpireChallenge(cid, addr string) {
 	r.expireSchedMu.Lock()
 	defer r.expireSchedMu.Unlock()
 	if r.expireSched == nil {
 		r.expireSched = make(map[string]*time.Timer)
 	}
-	// Cancel any prior timer for this cid (idempotent under flapping).
-	if old, ok := r.expireSched[cid]; ok {
+	// Cancel any prior timer for this escrow (idempotent under flapping).
+	if old, ok := r.expireSched[addr]; ok {
 		old.Stop()
 	}
 	delay := onChainChallengeWindow + onChainChallengeBuffer
@@ -379,8 +291,8 @@ func (r *Runtime) scheduleExpireChallenge(cid string, cidHash [32]byte) {
 		// Tests inject a short-circuit clock.
 		delay = hook(delay)
 	}
-	r.expireSched[cid] = time.AfterFunc(delay, func() {
-		r.fireExpireChallenge(cid, cidHash)
+	r.expireSched[addr] = time.AfterFunc(delay, func() {
+		r.fireExpireChallenge(cid, addr)
 	})
 }
 
@@ -388,14 +300,14 @@ func (r *Runtime) scheduleExpireChallenge(cid string, cidHash [32]byte) {
 // context (the tick context may have exited by now) and calls
 // ExpireChallenge on the configured client, classifying benign
 // reverts (replicator responded in time) as success-with-a-shrug.
-func (r *Runtime) fireExpireChallenge(cid string, cidHash [32]byte) {
+func (r *Runtime) fireExpireChallenge(cid, addr string) {
 	client := r.cfg.EscrowClient
 	if client == nil {
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.backgroundCtxOrTODO(), 60*time.Second)
 	defer cancel()
-	txHash, err := client.ExpireChallenge(ctx, cidHash)
+	txHash, err := client.ExpireChallengeAt(ctx, addr)
 	if err != nil {
 		if isBenignRevert(err) {
 			log.Printf("mesh: proof_of_storage: expireChallenge no-op cid=%s (replicator responded in time): %v",
@@ -408,7 +320,7 @@ func (r *Runtime) fireExpireChallenge(cid string, cidHash [32]byte) {
 	log.Printf("mesh: proof_of_storage: expireChallenge tx=%s cid=%s", txHash, cid)
 
 	r.expireSchedMu.Lock()
-	delete(r.expireSched, cid)
+	delete(r.expireSched, addr)
 	r.expireSchedMu.Unlock()
 }
 
@@ -466,31 +378,35 @@ func containsASCII(haystack, needle string) bool {
 // own field block doesn't balloon. See Runtime struct in runtime.go
 // for the field declarations.
 
-// newKeccak256 wraps the sha3 primitive for the keccakCIDASCII helper.
-// Kept factored so the test file can stub in a deterministic hasher
-// if ever needed (currently not required).
-type keccak256er interface {
-	Write(p []byte) (int, error)
-	Sum(b []byte) []byte
-}
-
-func newKeccak256() keccak256er {
-	return keccak256NewFn()
-}
-
-// keccak256NewFn is package-level so tests can override the hash
-// construction if needed. Default delegates to sha3.NewLegacyKeccak256
-// imported in keccak_newkeccak.go (see below).
-var keccak256NewFn = defaultKeccak256New
-
-// pickTargetPeer returns a peerID to challenge for the given cid.
+// pickTargetPeer returns the swarm NodeID of a node recorded as holding cid,
+// chosen at random, or "" when none is recorded.
 func (r *Runtime) pickTargetPeer(cid string, rng *rand.Rand) string {
-	if r.blobRarestFirst == nil {
+	holders := r.holderRecord()
+	if holders == nil {
 		return ""
 	}
-	peers := r.blobRarestFirst.PeersForCID(cid)
+	peers := holders.holders(cid)
 	if len(peers) == 0 {
 		return ""
 	}
 	return peers[rng.Intn(len(peers))]
+}
+
+// escrowResolver is the configured EscrowResolver, else the holder record
+// (fed by holders' signed acceptances), else nil.
+func (r *Runtime) escrowResolver() EscrowCIDResolver {
+	if r.cfg.EscrowResolver != nil {
+		return r.cfg.EscrowResolver
+	}
+	if h := r.holderRecord(); h != nil {
+		return h
+	}
+	return nil
+}
+
+// holderRecord returns the holder record startProofOfStorage made, or nil.
+func (r *Runtime) holderRecord() *blobHolders {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.blobHolders
 }

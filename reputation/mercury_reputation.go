@@ -10,13 +10,14 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"sync"
 	"time"
 
+	"github.com/bbmumford/mercury/internal/swarmtopic"
 	plutusRep "github.com/bbmumford/plutus/reputation"
-	"github.com/bbmumford/whisper"
 )
 
 const (
@@ -86,77 +87,36 @@ func (r *Review) Verify() bool {
 	return ed25519.Verify(r.ReviewerPubKey, digest, r.Signature)
 }
 
-// reviewStateStore answers whisper.StateStore for the mercury.reviews
-// topic. Fingerprint, Snapshot and Delta read the service's record set,
-// which holds the encoding of exactly the reviews in the service, so the
-// summary whisper's G2 digest compares covers every held review's content,
-// and Delta filters on the time a review was stored here rather than its
-// author's Timestamp, which whisper's per-peer watermark (the local time it
-// last selected records for that peer) cannot be compared with. Apply
-// admits through mergeReview, the rule Submit and the gossip subscriber use.
-type reviewStateStore struct {
-	service *ReviewService
-}
-
-// Fingerprint summarises every held review's content; 0 when none is held.
-func (s *reviewStateStore) Fingerprint() uint64 { return s.service.records.Fingerprint() }
-
-// Snapshot returns every held review.
-func (s *reviewStateStore) Snapshot() [][]byte { return s.service.records.Snapshot() }
-
-// Delta returns the reviews stored here at or after since.
-func (s *reviewStateStore) Delta(since time.Time) [][]byte { return s.service.records.Delta(since) }
-
-// BucketDigest lets a fingerprint mismatch narrow to the differing buckets.
-func (s *reviewStateStore) BucketDigest(buckets uint16) []uint64 {
-	return s.service.records.BucketDigest(buckets)
-}
-
-// RecordsInBuckets serves the reviews of the buckets a peer differs on.
-func (s *reviewStateStore) RecordsInBuckets(buckets uint16, want []bool) [][]byte {
-	return s.service.records.RecordsInBuckets(buckets, want)
-}
-
-// Apply admits a review a peer sent through state sync, refusing what
-// mergeReview refuses.
-func (s *reviewStateStore) Apply(data []byte) error {
-	var r Review
-	if err := json.Unmarshal(data, &r); err != nil {
-		return fmt.Errorf("reputation: unmarshal review: %w", err)
-	}
-	return s.service.mergeReview(&r)
-}
-
-// ReviewService manages marketplace-specific reviews. Reviews are gossiped
-// via Whisper StatefulMerge on the mercury.reviews topic. records holds the
-// encoding of each review in reviews under reviewKey, written only by
-// mergeReview under mu, so the two never disagree.
+// ReviewService manages marketplace-specific reviews. Each review is published
+// into its (seller, reviewer, order) slot on mercury.reviews.
 type ReviewService struct {
-	whisper *whisper.Engine
+	node    swarmtopic.Node
+	subs    swarmtopic.Subscriptions
 	reviews map[string][]Review // hex(sellerPubKey) -> reviews
-	records *whisper.RecordSet  // reviewKey -> encoded review
 	mu      sync.RWMutex
 }
 
-// NewReviewService creates a ReviewService wired to the given Whisper engine.
-func NewReviewService(engine *whisper.Engine) *ReviewService {
+// NewReviewService creates a ReviewService on the host's swarm node; a node
+// subscribing later is replayed every current review. A nil node keeps the
+// service local.
+func NewReviewService(node swarmtopic.Node) *ReviewService {
 	rs := &ReviewService{
-		whisper: engine,
+		node:    node,
 		reviews: make(map[string][]Review),
-		records: whisper.NewRecordSet(),
 	}
 
-	store := &reviewStateStore{service: rs}
-
-	_ = engine.RegisterTopic(topicReviews, whisper.TopicConfig{
-		Mode:  whisper.StatefulMerge,
-		Store: store,
-		Rumor: true,
-	})
-
-	engine.Subscribe(topicReviews, &reviewSubscriber{service: rs})
+	// A fresh Subscriptions is open, so the only refusal is the node's own,
+	// and a service that hears nothing still works locally.
+	_ = rs.subs.Subscribe(node, topicReviews, &reviewSubscriber{service: rs})
 
 	return rs
+}
+
+// Close releases the service's subscription on the host's node, which
+// outlives the service: after Close no review reaches it from the node. It is
+// safe to call more than once.
+func (rs *ReviewService) Close() {
+	rs.subs.Close()
 }
 
 // Submit publishes a review. The review must be signed and valid.
@@ -167,15 +127,15 @@ func (rs *ReviewService) Submit(review Review) error {
 		return err
 	}
 
-	// Publish to gossip — mergeReview already applied local state above,
-	// so we skip cfg.Store.Apply (that path is for the gossip receive side).
+	// Publish to gossip — mergeReview already applied local state above.
 	data, err := json.Marshal(review)
 	if err != nil {
 		return fmt.Errorf("reputation: marshal review: %w", err)
 	}
 
-	// Broadcast to peers via Whisper.
-	if err := rs.whisper.Publish(topicReviews, data); err != nil {
+	// Publish into the review's slot for peers.
+	key := reviewKey(hex.EncodeToString(review.SellerPubKey), hex.EncodeToString(review.ReviewerPubKey), review.OrderID)
+	if err := swarmtopic.Publish(rs.node, topicReviews, key, data); err != nil && !errors.Is(err, swarmtopic.ErrNoNode) {
 		return fmt.Errorf("reputation: publish review: %w", err)
 	}
 
@@ -229,15 +189,15 @@ func (rs *ReviewService) ReviewCount(pubkey ed25519.PublicKey) int {
 	return len(rs.reviews[key])
 }
 
-// mergeReview admits one review, from Submit, from gossip
-// (reviewSubscriber.OnBroadcast) or from state sync (reviewStateStore.Apply),
-// under one rule, so a peer cannot place on one path a review another
-// refuses: validateReview's checks, then one review per reviewer per order.
-// When two versions of the same reviewer's review of an order meet, the
-// earlier Timestamp is kept, and an equal Timestamp is settled by the
-// smaller signature, so every node keeps the same one whatever order they
-// arrived in and the content fingerprints whisper compares can agree. A
-// review that does not replace the held one is not an error.
+// mergeReview admits one review, from Submit or from gossip
+// (reviewSubscriber.OnBroadcast, which also hands it every review the node
+// replays or repairs), under one rule, so a peer cannot place on one path a
+// review another refuses: validateReview's checks, then one review per
+// reviewer per order. When two versions of the same reviewer's review of an
+// order meet, the earlier Timestamp is kept, and an equal Timestamp is
+// settled by the smaller signature, so every node keeps the same one
+// whatever order they arrived in. A review that does not replace the held
+// one is not an error.
 func (rs *ReviewService) mergeReview(r *Review) error {
 	if err := validateReview(r); err != nil {
 		return err
@@ -260,16 +220,11 @@ func (rs *ReviewService) mergeReview(r *Review) error {
 	}
 
 	cp := *r
-	data, err := json.Marshal(&cp)
-	if err != nil {
-		return fmt.Errorf("reputation: marshal review: %w", err)
-	}
 	if held >= 0 {
 		rs.reviews[sellerHex][held] = cp
 	} else {
 		rs.reviews[sellerHex] = append(rs.reviews[sellerHex], cp)
 	}
-	rs.records.Put(reviewKey(sellerHex, reviewerHex, r.OrderID), data)
 	return nil
 }
 
@@ -318,12 +273,12 @@ func validateReview(r *Review) error {
 	return nil
 }
 
-// reviewSubscriber implements whisper.Subscriber for review gossip.
+// reviewSubscriber implements swarmtopic.Receiver for review gossip.
 type reviewSubscriber struct {
 	service *ReviewService
 }
 
-// OnBroadcast implements whisper.Subscriber. A refused review is dropped:
+// OnBroadcast implements swarmtopic.Receiver. A refused review is dropped:
 // gossip is best-effort.
 func (s *reviewSubscriber) OnBroadcast(topic string, from string, payload []byte) {
 	var r Review

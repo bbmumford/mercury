@@ -8,13 +8,16 @@ package main
 import (
 	"crypto/ed25519"
 	"encoding/hex"
+	"errors"
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/bbmumford/mercury/discovery"
 	"github.com/bbmumford/mercury/order"
 	"github.com/bbmumford/mercury/profile"
 	"github.com/bbmumford/mercury/reputation"
+	meshruntime "github.com/bbmumford/mercury/runtime/mesh"
 	"github.com/bbmumford/mercury/store"
 
 	minerva_messaging "github.com/bbmumford/minerva/messaging"
@@ -66,6 +69,18 @@ func (a *App) AddListing(listing store.Listing) (string, error) {
 		Keywords:    listing.Keywords,
 		UpdatedAt:   listing.UpdatedAt,
 	})
+
+	// A digital good's content is pinned on paid replicators under the
+	// listing's terms when the mesh runtime has an escrow factory; pinning
+	// waits for replicators' offers, so it runs apart from the add.
+	if a.mesh != nil && listing.Digital && listing.DigitalCID != "" {
+		l := listing
+		go func() {
+			if _, err := a.mesh.PinListing(a.ctx, &l); err != nil && !errors.Is(err, meshruntime.ErrPinningOff) {
+				log.Printf("mercury: pin listing %s: %v", l.ID, err)
+			}
+		}()
+	}
 
 	return listing.ID, nil
 }

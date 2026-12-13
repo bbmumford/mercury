@@ -27,7 +27,7 @@ type fakeEscrowClient struct {
 	opens     []fakeOpenCall
 	expires   []fakeExpireCall
 	posts     []string
-	creates   []onchain.CreatePinParams
+	releases  []string
 	openErr   error
 	expireErr error
 	openCount atomic.Int64
@@ -35,20 +35,18 @@ type fakeEscrowClient struct {
 }
 
 type fakeOpenCall struct {
-	CID      [32]byte
-	Nonce    [32]byte
-	Expected [32]byte
+	Addr string
 }
 
 type fakeExpireCall struct {
-	CID [32]byte
+	Addr string
 }
 
-func (f *fakeEscrowClient) CreatePin(_ context.Context, p onchain.CreatePinParams) (string, error) {
+func (f *fakeEscrowClient) ReleaseWeekly(_ context.Context, addr string) (string, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.creates = append(f.creates, p)
-	return "0xfake-escrow", nil
+	f.releases = append(f.releases, addr)
+	return "0xfake-release-tx", nil
 }
 
 func (f *fakeEscrowClient) PostBond(_ context.Context, addr string) (string, error) {
@@ -58,22 +56,22 @@ func (f *fakeEscrowClient) PostBond(_ context.Context, addr string) (string, err
 	return "0xfake-bond-tx", nil
 }
 
-func (f *fakeEscrowClient) OpenChallenge(_ context.Context, cid, nonce, expected [32]byte) (string, error) {
+func (f *fakeEscrowClient) OpenChallengeAt(_ context.Context, addr string) (string, error) {
 	f.openCount.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.opens = append(f.opens, fakeOpenCall{CID: cid, Nonce: nonce, Expected: expected})
+	f.opens = append(f.opens, fakeOpenCall{Addr: addr})
 	if f.openErr != nil {
 		return "", f.openErr
 	}
 	return "0xfake-open-tx", nil
 }
 
-func (f *fakeEscrowClient) ExpireChallenge(_ context.Context, cid [32]byte) (string, error) {
+func (f *fakeEscrowClient) ExpireChallengeAt(_ context.Context, addr string) (string, error) {
 	f.expCount.Add(1)
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.expires = append(f.expires, fakeExpireCall{CID: cid})
+	f.expires = append(f.expires, fakeExpireCall{Addr: addr})
 	if f.expireErr != nil {
 		return "", f.expireErr
 	}
@@ -88,31 +86,21 @@ func (f *fakeEscrowClient) snapshotExpires() []fakeExpireCall {
 	return out
 }
 
-// mapResolver satisfies EscrowCIDResolver.
+// mapResolver satisfies EscrowCIDResolver from a "cid/holder" table.
 type mapResolver struct {
 	m map[string]string
 }
 
-func (r *mapResolver) EscrowAddressForCID(cid string) (string, bool) {
-	addr, ok := r.m[cid]
+func (r *mapResolver) EscrowAddressFor(cid, holder string) (string, bool) {
+	addr, ok := r.m[cid+"/"+holder]
 	return addr, ok
 }
-
-// stubPieceStore is a minimal fake of the distributed.Store. Only the
-// Has / Get entry points used by buildOnChainChallengeInputs are
-// needed, but the helper takes a *distributed.Store directly — which
-// we cannot fake out easily. Instead, buildOnChainChallengeInputs
-// returns false when blobStore is nil, and the tests exercise the
-// escalation path up to THAT branch by asserting that an absent piece
-// produces no OpenChallenge call. A companion test that populates a
-// real store is wired in runtime_test.go when the shared blob pipeline
-// lands.
 
 func TestEscalateMissOnChain_NilEscrowClient_NoOp(t *testing.T) {
 	t.Parallel()
 	r := &Runtime{cfg: Config{}} // EscrowClient == nil
 	r.escalateMissOnChain(context.Background(), "bafy1",
-		onchain.ChallengeResult{Reason: "timeout"})
+		onchain.ChallengeResult{PeerID: "peer-1", Reason: "timeout"})
 	// No panic, no observable state change. Asserting on the
 	// "nothing happened" invariant is mostly about not regressing
 	// the nil-guard; we verify by checking there is no active timer.
@@ -126,7 +114,7 @@ func TestEscalateMissOnChain_NilResolver_NoOp(t *testing.T) {
 	fake := &fakeEscrowClient{}
 	r := &Runtime{cfg: Config{EscrowClient: fake}}
 	r.escalateMissOnChain(context.Background(), "bafy1",
-		onchain.ChallengeResult{Reason: "timeout"})
+		onchain.ChallengeResult{PeerID: "peer-1", Reason: "timeout"})
 	if got := fake.openCount.Load(); got != 0 {
 		t.Errorf("OpenChallenge called %d times without a resolver", got)
 	}
@@ -137,11 +125,11 @@ func TestEscalateMissOnChain_NonSlashableReason_NoOp(t *testing.T) {
 	fake := &fakeEscrowClient{}
 	r := &Runtime{cfg: Config{
 		EscrowClient:   fake,
-		EscrowResolver: &mapResolver{m: map[string]string{"bafy1": "0xaaa"}},
+		EscrowResolver: &mapResolver{m: map[string]string{"bafy1/peer-1": "0xaaa"}},
 	}}
 	for _, reason := range []string{"transport:dial refused", "decode_error", "cid_mismatch", "empty_response"} {
 		r.escalateMissOnChain(context.Background(), "bafy1",
-			onchain.ChallengeResult{Reason: reason})
+			onchain.ChallengeResult{PeerID: "peer-1", Reason: reason})
 	}
 	if got := fake.openCount.Load(); got != 0 {
 		t.Errorf("OpenChallenge called %d times for non-slashable reasons", got)
@@ -156,26 +144,37 @@ func TestEscalateMissOnChain_NoMapping_NoOp(t *testing.T) {
 		EscrowResolver: &mapResolver{m: map[string]string{}}, // empty
 	}}
 	r.escalateMissOnChain(context.Background(), "unknown-cid",
-		onchain.ChallengeResult{Reason: "timeout"})
+		onchain.ChallengeResult{PeerID: "peer-1", Reason: "timeout"})
 	if got := fake.openCount.Load(); got != 0 {
 		t.Errorf("OpenChallenge called %d times without a CID mapping", got)
 	}
 }
 
-func TestEscalateMissOnChain_MissingBlobStore_NoOp(t *testing.T) {
+// TestEscalateMissOnChain_OpensAChallengeWithNoContent: the on-chain
+// challenge names no hash, so a challenger holding none of the content opens
+// it on the holder's escrow and schedules its expiry.
+func TestEscalateMissOnChain_OpensAChallengeWithNoContent(t *testing.T) {
 	t.Parallel()
-	// EscrowClient + resolver both set, but blobStore nil → the
-	// buildOnChainChallengeInputs helper returns ok=false and no
-	// on-chain call is issued.
 	fake := &fakeEscrowClient{}
 	r := &Runtime{cfg: Config{
 		EscrowClient:   fake,
-		EscrowResolver: &mapResolver{m: map[string]string{"bafy1": "0xaaa"}},
+		EscrowResolver: &mapResolver{m: map[string]string{"bafy1/peer-1": "0xaaa"}},
 	}} // blobStore stays nil
+	r.expireScheduleHook = func(time.Duration) time.Duration { return time.Millisecond }
 	r.escalateMissOnChain(context.Background(), "bafy1",
-		onchain.ChallengeResult{Reason: "timeout"})
-	if got := fake.openCount.Load(); got != 0 {
-		t.Errorf("OpenChallenge called %d times without a blob store", got)
+		onchain.ChallengeResult{PeerID: "peer-1", Reason: "timeout"})
+	fake.mu.Lock()
+	opens := append([]fakeOpenCall(nil), fake.opens...)
+	fake.mu.Unlock()
+	if len(opens) != 1 || opens[0].Addr != "0xaaa" {
+		t.Fatalf("opened %+v, want one challenge on 0xaaa", opens)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for len(fake.snapshotExpires()) == 0 && time.Now().Before(deadline) {
+		time.Sleep(time.Millisecond)
+	}
+	if got := fake.snapshotExpires(); len(got) != 1 || got[0].Addr != "0xaaa" {
+		t.Fatalf("expired %+v, want the opened challenge's expiry on 0xaaa", got)
 	}
 }
 
@@ -186,11 +185,7 @@ func TestScheduleExpireChallenge_FiresAfterDelay(t *testing.T) {
 	// Compress the 24h window to 10ms for the test via the hook.
 	r.expireScheduleHook = func(time.Duration) time.Duration { return 10 * time.Millisecond }
 
-	var cidHash [32]byte
-	for i := range cidHash {
-		cidHash[i] = byte(0x42)
-	}
-	r.scheduleExpireChallenge("bafy42", cidHash)
+	r.scheduleExpireChallenge("bafy42", "0xe42")
 
 	// Wait up to 500ms for the timer to fire + the call to record.
 	deadline := time.Now().Add(500 * time.Millisecond)
@@ -204,8 +199,8 @@ func TestScheduleExpireChallenge_FiresAfterDelay(t *testing.T) {
 		t.Fatalf("ExpireChallenge fired %d times, want 1", got)
 	}
 	got := fake.snapshotExpires()
-	if got[0].CID != cidHash {
-		t.Errorf("cid mismatch: got %x, want %x", got[0].CID[:], cidHash[:])
+	if got[0].Addr != "0xe42" {
+		t.Errorf("escrow: got %s, want 0xe42", got[0].Addr)
 	}
 }
 
@@ -215,12 +210,10 @@ func TestScheduleExpireChallenge_Idempotent_CancelsPrior(t *testing.T) {
 	r := &Runtime{cfg: Config{EscrowClient: fake}}
 	r.expireScheduleHook = func(time.Duration) time.Duration { return 50 * time.Millisecond }
 
-	var cidHash [32]byte
-	copy(cidHash[:], []byte("idempotent-cid--padding---32byte"))
 	// Schedule twice — the second call should cancel the first so only
 	// one ExpireChallenge fires.
-	r.scheduleExpireChallenge("idem", cidHash)
-	r.scheduleExpireChallenge("idem", cidHash)
+	r.scheduleExpireChallenge("idem", "0xe1")
+	r.scheduleExpireChallenge("idem", "0xe1")
 
 	// Wait for the surviving timer to fire, polling so a loaded host that
 	// runs the 50ms timer late does not read zero, then wait past both
@@ -241,8 +234,7 @@ func TestFireExpireChallenge_BenignRevert_NoError(t *testing.T) {
 		expireErr: errors.New("execution reverted: ChallengeWindowNotExpired()"),
 	}
 	r := &Runtime{cfg: Config{EscrowClient: fake}}
-	var cidHash [32]byte
-	r.fireExpireChallenge("bafyX", cidHash)
+	r.fireExpireChallenge("bafyX", "0xe1")
 	// We can't observe much from the outside, but we can verify the
 	// call was made exactly once and did not panic on the benign
 	// revert.

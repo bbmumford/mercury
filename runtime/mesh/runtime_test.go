@@ -19,6 +19,7 @@ import (
 // seeding).
 func minimalConfig(dir string) Config {
 	return Config{
+		Node:                     newFakeNode(),
 		EnableReplication:        true,
 		EnableBlobProvider:       true,
 		EnableMessageRelay:       true,

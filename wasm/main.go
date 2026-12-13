@@ -89,6 +89,10 @@ func main() {
 	// Peer presence
 	set("getPeerPresence", bridge.getPeerPresence)
 
+	// Mesh: join through a relay's WebSocket, and leave it
+	set("connectRelay", bridge.connectRelay)
+	set("disconnectRelay", bridge.disconnectRelay)
+
 	// Rate-limit configuration hook (called once at startup by JS to raise or
 	// lower the bridge defaults). This call itself is NOT rate-limited.
 	installInitRateLimits(mercury, limiter)

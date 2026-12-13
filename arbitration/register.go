@@ -13,8 +13,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bbmumford/mercury/internal/swarmtopic"
 	plutus_arb "github.com/bbmumford/plutus/arbitrator"
-	"github.com/bbmumford/whisper"
 )
 
 const (
@@ -63,7 +63,7 @@ type MercuryArbitratorProfile struct {
 // languages, response times, and capacity tracking.
 type ArbitrationService struct {
 	plutusRegistry *plutus_arb.ArbitratorRegistry
-	whisper        *whisper.Engine
+	node           swarmtopic.Node
 
 	mu            sync.RWMutex
 	localProfiles map[string]*MercuryArbitratorProfile // hex(pubkey) -> profile
@@ -75,19 +75,17 @@ type ArbitrationService struct {
 }
 
 // NewArbitrationService creates an ArbitrationService wired to Plutus for
-// identity/registry and Whisper for gossip propagation of Mercury extensions.
-func NewArbitrationService(plutusReg *plutus_arb.ArbitratorRegistry, engine *whisper.Engine) *ArbitrationService {
+// identity/registry and the host's swarm node for gossip propagation of
+// Mercury extensions. A nil node keeps the service local.
+func NewArbitrationService(plutusReg *plutus_arb.ArbitratorRegistry, node swarmtopic.Node) *ArbitrationService {
 	s := &ArbitrationService{
 		plutusRegistry: plutusReg,
-		whisper:        engine,
+		node:           node,
 		localProfiles:  make(map[string]*MercuryArbitratorProfile),
 	}
 
 	// Register the BroadcastOnly topic for Mercury arbitrator profile extensions.
 	// Errors are swallowed if the topic is already registered (idempotent).
-	_ = engine.RegisterTopic(topicMercuryArbitrators, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-	})
 
 	return s
 }
@@ -160,14 +158,14 @@ func (s *ArbitrationService) RegisterAsArbitrator(profile MercuryArbitratorProfi
 // swallowed because re-publish is the canonical liveness signal — a single
 // publish failure is corrected by the next tick.
 func (s *ArbitrationService) publishProfile(profile *MercuryArbitratorProfile) {
-	if s.whisper == nil {
+	if s.node == nil {
 		return
 	}
 	payload, err := json.Marshal(profile)
 	if err != nil {
 		return
 	}
-	_ = s.whisper.Publish(topicMercuryArbitrators, payload)
+	_ = swarmtopic.Broadcast(s.node, topicMercuryArbitrators, payload)
 }
 
 // StartLivenessLoop starts a background goroutine that re-publishes every

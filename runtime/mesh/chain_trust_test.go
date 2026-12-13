@@ -34,7 +34,7 @@ func TestTheBalanceWitnessSignsNothingForAMarkedChainUntilCleared(t *testing.T) 
 	provider := &countingProvider{}
 	rt.registerChainBalanceProvider(chainIDBitcoin, provider)
 
-	client := witness.NewBalanceVerifier(rt.plutus.Engine, witness.BalanceVerifierConfig{
+	client := witness.NewBalanceVerifier(rt.plutus.Node, witness.BalanceVerifierConfig{
 		Policy: witness.VerificationPolicy{MinWitnesses: 1, MinAgreement: 1, Timeout: 3 * time.Second},
 	})
 	query := func(addr string, timeout time.Duration) (*witness.BalanceResult, error) {

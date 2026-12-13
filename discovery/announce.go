@@ -10,11 +10,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"log"
 	"sync"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/mercury/internal/swarmtopic"
 )
 
 const (
@@ -100,7 +99,7 @@ func VerifyAnnouncement(rec *AnnounceRecord) bool {
 // Announcer periodically publishes this node's reachability to the gossip network.
 type Announcer struct {
 	config  AnnounceConfig
-	whisper *whisper.Engine
+	node    swarmtopic.Node
 	privKey ed25519.PrivateKey
 
 	mu      sync.Mutex
@@ -110,29 +109,21 @@ type Announcer struct {
 
 // NewAnnouncer creates an Announcer that will broadcast custom reachability
 // addresses on the mercury.announce gossip topic.
-func NewAnnouncer(config AnnounceConfig, engine *whisper.Engine, privKey ed25519.PrivateKey) *Announcer {
+func NewAnnouncer(config AnnounceConfig, node swarmtopic.Node, privKey ed25519.PrivateKey) *Announcer {
 	if config.Interval <= 0 {
 		config.Interval = defaultAnnounceInterval
 	}
 	return &Announcer{
 		config:  config,
-		whisper: engine,
+		node:    node,
 		privKey: privKey,
 		stopped: make(chan struct{}),
 	}
 }
 
-// Start registers the gossip topic and begins the periodic announce loop.
+// Start begins the periodic announce loop.
 // Blocks until ctx is cancelled or Stop is called.
 func (a *Announcer) Start(ctx context.Context) error {
-	// Register the announce topic as BroadcastOnly with TTL.
-	if err := a.whisper.RegisterTopic(TopicAnnounce, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-		TTL:  announceTTL,
-	}); err != nil {
-		log.Printf("[ANNOUNCE] topic registration: %v (continuing)", err)
-	}
-
 	ctx, cancel := context.WithCancel(ctx)
 	a.mu.Lock()
 	a.cancel = cancel
@@ -189,7 +180,7 @@ func (a *Announcer) AnnounceNow() error {
 		return fmt.Errorf("announce: marshal: %w", err)
 	}
 
-	if err := a.whisper.Publish(TopicAnnounce, data); err != nil {
+	if err := swarmtopic.Broadcast(a.node, TopicAnnounce, data); err != nil {
 		return fmt.Errorf("announce: publish: %w", err)
 	}
 

@@ -16,6 +16,7 @@ import (
 	"github.com/bbmumford/diststore/advertise"
 	"github.com/bbmumford/diststore/cache"
 	"github.com/bbmumford/diststore/fetch"
+	"github.com/bbmumford/diststore/onchain"
 	"github.com/bbmumford/diststore/quota"
 	"github.com/bbmumford/diststore/rarest"
 	"github.com/bbmumford/diststore/replicate"
@@ -25,6 +26,7 @@ import (
 	minerva_sdk "github.com/bbmumford/minerva/sdk"
 	plutus "github.com/bbmumford/plutus"
 	btc "github.com/bbmumford/plutus/adapter/btc"
+	"github.com/bbmumford/swarm"
 
 	"github.com/bbmumford/minerva/messaging"
 )
@@ -88,6 +90,20 @@ type Runtime struct {
 	runCtx      context.Context
 	activeRoles []string
 
+	// requestStops releases every request handler and topic subscription
+	// the runtime installed on the host's node (serveRequests, subscribe);
+	// Stop runs them.
+	requestStops []swarm.Unsubscribe
+	// localHandlers holds this node's own answer to each topic it serves,
+	// which the tree query asks before the tree (treeQuery).
+	localHandlers map[string]topicResponder
+	// blobHolders records which nodes hold which blobs, for the storage
+	// challenger.
+	blobHolders *blobHolders
+	// pinner and keeper are paid pinning's seller side (startPinning).
+	pinner *onchain.Pinner
+	keeper *onchain.Keeper
+
 	// Proof-of-storage on-chain escalation scheduler. Populated on
 	// demand from the challenger loop; see proof_of_storage.go.
 	expireSchedMu      sync.Mutex
@@ -107,7 +123,8 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 		status: newStatusTracker(),
 	}
 
-	// Build Minerva first — Plutus wires itself to its Whisper engine.
+	// Build Minerva first; minerva, plutus and mercury then share the host's
+	// swarm node, so the mesh sees a single marketplace node.
 	node, err := buildMinervaNode(cfg)
 	if err != nil {
 		return nil, err
@@ -121,13 +138,12 @@ func NewRuntime(cfg Config) (*Runtime, error) {
 	}
 	r.plutus = pSDK
 
-	// Minerva shares Plutus' Whisper engine so the mesh sees a single
-	// node.
-	r.minerva.SetWhisperEngine(pSDK.Engine)
+	r.minerva.SetSwarmNode(cfg.Node)
 
 	if cfg.EnableMarketplace {
 		mSDK, err := buildMercurySDK(cfg, plutus.Config{
 			Mnemonic: pSDK.Mnemonic,
+			Node:     cfg.Node,
 		})
 		if err != nil {
 			return nil, fmt.Errorf("mesh: %w", err)
@@ -193,6 +209,7 @@ func (r *Runtime) Stop() error {
 	r.mu.Lock()
 	if !r.started {
 		r.mu.Unlock()
+		r.releaseNode()
 		return nil
 	}
 	cancel := r.cancel
@@ -203,6 +220,7 @@ func (r *Runtime) Stop() error {
 	if cancel != nil {
 		cancel()
 	}
+	r.releaseNode()
 
 	done := make(chan error, 1)
 	go func() {
@@ -254,6 +272,19 @@ func (r *Runtime) Stop() error {
 	case <-time.After(shutdownTimeout):
 		r.status.markStopped()
 		return fmt.Errorf("mesh: shutdown exceeded %s", shutdownTimeout)
+	}
+}
+
+// releaseNode removes everything the runtime installed on the host's node,
+// which outlives it: its request handlers and topic subscriptions
+// (stopServing) and its plutus SDK's service subscriptions. The mercury
+// SDK's are released by its Stop. NewRuntime subscribes the plutus SDK's
+// services, so a Runtime stopped without having started, or after a failed
+// Start, releases them too.
+func (r *Runtime) releaseNode() {
+	r.stopServing()
+	if r.plutus != nil {
+		r.plutus.StopServices()
 	}
 }
 
@@ -310,8 +341,7 @@ func buildMinervaNode(cfg Config) (*minerva_sdk.Node, error) {
 	return minerva_sdk.NewNode(opts...), nil
 }
 
-// buildPlutusSDK wires a Plutus SDK. Minerva wires engine sharing
-// separately after construction.
+// buildPlutusSDK wires a Plutus SDK on the host's swarm node.
 func buildPlutusSDK(cfg Config) (*plutus.PlutusSDK, error) {
 	// Copy PRCAddresses into the plutus.Config so the SDK's wallet resolves
 	// each chain's PRC from the same map as the runtime. A chain the map
@@ -319,6 +349,7 @@ func buildPlutusSDK(cfg Config) (*plutus.PlutusSDK, error) {
 	// fees on it.
 	pcfg := plutus.Config{
 		PRCAddresses: map[string]string{},
+		Node:         cfg.Node,
 	}
 	for k, v := range cfg.PRCAddresses {
 		pcfg.PRCAddresses[k] = v
@@ -342,6 +373,7 @@ func buildMercurySDK(cfg Config, plutusCfg plutus.Config) (*mercury.MercurySDK, 
 	mcfg := mercury.Config{
 		AppID:            cfg.AppID,
 		PlutusConfig:     plutusCfg,
+		Swarm:            cfg.Node,
 		StoreName:        cfg.StoreName,
 		StoreDescription: cfg.StoreDescription,
 	}
@@ -391,6 +423,7 @@ func (r *Runtime) startAll(ctx context.Context) error {
 		}
 	}
 
+	record(r.wireEscrowContracts())
 	if r.cfg.EnableReplication {
 		record(r.startReplicator(ctx))
 	}
@@ -408,6 +441,9 @@ func (r *Runtime) startAll(ctx context.Context) error {
 	}
 	if r.cfg.EnableMarketplace {
 		record(r.startMarketplace(ctx))
+	}
+	if r.cfg.Pinning.Policy.Enabled || len(r.cfg.Pinning.Factories) > 0 {
+		record(r.startPinning(ctx))
 	}
 
 	if firstErr != nil {

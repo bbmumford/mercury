@@ -357,6 +357,13 @@
             <div class="panel-body hidden" id="mesh-settings-body">
                 <form id="mesh-settings-form" autocomplete="off">
                     <div class="field-row">
+                        <label class="field-label" for="ms-relay-url">
+                            Relay host
+                            <span class="field-hint">ws:// or wss:// URL the app joins the mesh through. Without one the marketplace does not start. Takes effect at the next start.</span>
+                        </label>
+                        <input type="url" id="ms-relay-url" placeholder="wss://relay.example:443">
+                    </div>
+                    <div class="field-row">
                         <label class="field-label" for="ms-enabled">
                             Enable mesh participation
                             <span class="field-hint">Master switch. Disabling skips all roles.</span>
@@ -505,6 +512,7 @@
         }
 
         function applySettingsToForm(s) {
+            document.getElementById("ms-relay-url").value = s.relayUrl || "";
             document.getElementById("ms-enabled").checked = !!s.enabled;
             // Witness is one checkbox that drives both balance + tx witness.
             const witnessOn = !!(s.enableBalanceWitness || s.enableTxWitness);
@@ -593,6 +601,7 @@
             }
 
             const settings = {
+                relayUrl: document.getElementById("ms-relay-url").value.trim(),
                 enabled: document.getElementById("ms-enabled").checked,
                 enableReplication: document.getElementById("ms-replicator").checked,
                 enableBlobProvider: document.getElementById("ms-blob-provider").checked,

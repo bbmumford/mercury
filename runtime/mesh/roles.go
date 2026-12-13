@@ -9,9 +9,11 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"sort"
 	"time"
 
 	"github.com/bbmumford/minerva/messaging"
+	minerva_sdk "github.com/bbmumford/minerva/sdk"
 	plutus "github.com/bbmumford/plutus"
 	plutuswallet "github.com/bbmumford/plutus/wallet"
 	"github.com/bbmumford/plutus/witness"
@@ -97,22 +99,42 @@ func (r *Runtime) startBalanceWitness(ctx context.Context) error {
 }
 
 // startTxWitness mirrors startBalanceWitness: BTC subrole gates on
-// Neutrino readiness per attestation; EVM is permanently inactive.
+// Neutrino readiness per attestation; EVM attestation is permanently
+// inactive. Separately, each chain in Config.TxSubmitters is served as a
+// broadcast witness: requests are submitted there and answered signed, and
+// the chain joins the witness profile with the broadcast capability (one
+// profile per key, so both parts register together).
 func (r *Runtime) startTxWitness(ctx context.Context) error {
 	if r.plutus == nil {
 		return errors.New("mesh: tx witness requires Plutus SDK")
 	}
+	var chains, caps []string
+	if len(r.cfg.TxSubmitters) > 0 && r.plutus.BroadcastService != nil {
+		if err := r.plutus.BroadcastService.ServeBroadcasts(r.plutus.IdentityKey, r.cfg.TxSubmitters); err != nil {
+			r.status.recordError(fmt.Errorf("mesh: serve broadcasts: %w", err))
+		} else {
+			for c := range r.cfg.TxSubmitters {
+				chains = append(chains, c)
+			}
+			sort.Strings(chains)
+			caps = append(caps, witness.CapabilityBroadcast)
+		}
+	}
 	if r.neutrino != nil {
 		r.activeRoles = append(r.activeRoles, RoleTxWitness, RoleTxWitnessBTC)
 		r.status.recordAttestationCapability(RoleTxWitnessBTC)
-		caps := []string{"tx-confirm"}
+		btcCaps := []string{"tx-confirm"}
 		if r.cfg.EnableBalanceWitness {
-			caps = append([]string{"balance"}, caps...)
+			btcCaps = append([]string{"balance"}, btcCaps...)
 		}
-		r.registerWitnessProfile(ctx, []string{chainIDBitcoin}, caps)
+		chains = append([]string{chainIDBitcoin}, chains...)
+		caps = append(btcCaps, caps...)
 	} else {
 		r.status.markRoleInactive(RoleTxWitnessBTC,
 			"tx_witness.btc: embedded neutrino SPV unavailable")
+	}
+	if len(chains) > 0 {
+		r.registerWitnessProfile(ctx, chains, caps)
 	}
 	r.status.markRoleInactive(RoleTxWitnessEVM, InactiveReasonEVMNoLightClient)
 	r.status.setEnabledRoles(r.activeRoles)
@@ -125,10 +147,7 @@ func (r *Runtime) startMessageRelay(ctx context.Context) error {
 	if r.minerva == nil {
 		return errors.New("mesh: relay requires Minerva node")
 	}
-	if r.plutus == nil || r.plutus.Engine == nil {
-		return errors.New("mesh: relay requires Whisper engine")
-	}
-	transport := messaging.NewWhisperTransport(r.plutus.Engine)
+	transport := minerva_sdk.NewSwarmTransport(r.cfg.Node)
 	relay := messaging.NewMessageRelay(
 		transport,
 		messaging.RelayRoleRelay,

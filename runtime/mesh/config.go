@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/bbmumford/diststore/onchain"
+	"github.com/bbmumford/plutus/witness"
 )
 
 // defaultNeutrinoBirthHeight — pre-Segwit blocks are uninteresting for any
@@ -53,6 +54,11 @@ const defaultFeeDistributionWindow = 24 * time.Hour
 // Mercury SDK's separate RPC config, which is orthogonal and never used
 // for signing.
 type Config struct {
+	// Node is the host's swarm node for the marketplace (see Node). It is
+	// required: Validate refuses a Config without one, since every role
+	// gossips, asks or answers on it.
+	Node Node
+
 	// --- Role flags -------------------------------------------------------
 
 	EnableReplication    bool
@@ -183,46 +189,33 @@ type Config struct {
 	// for mercury-node / Wails — they're dedicated processes).
 	Governor GovernorHook
 
-	// EscrowClient is the on-chain driver used by the proof-of-storage
-	// loop to submit miss proofs to PlutusStorageEscrow. When non-nil,
-	// the challenger loop automatically calls OpenChallenge on any
-	// CID+peer combination that times out / signature-fails / responds
-	// with a nonce mismatch, then schedules an ExpireChallenge 24h
-	// later so the contract can record the miss and (on 2nd miss in a
-	// week) slash the replicator's bond.
-	//
-	// When nil, the challenger loop still records misses to the local
-	// Scoreboard but does NOT attempt any on-chain activity. This is
-	// the expected configuration for callers that have not yet wired
-	// a chain adapter (e.g. browser WASM nodes) — it is NOT an error.
-	//
-	// The concrete implementation is *plutus/blob.StorageEscrowClient;
-	// tests may pass any onchain.EscrowClient.
+	// EscrowClient drives storage escrows by address: the challenger opens
+	// and expires on-chain challenges on a holder that missed (a second miss
+	// in a week slashes its bond), a replicator bonds, and the seller's keeper
+	// releases weekly fees. Nil keeps all of that off chain; the
+	// challenger still records misses locally. The concrete client is
+	// plutus/blob.StorageEscrowClient.
 	EscrowClient onchain.EscrowClient
 
-	// EscrowResolver resolves a CID string to the PlutusStorageEscrow
-	// contract address for that CID. The proof-of-storage loop queries
-	// this when it needs to know WHICH contract to submit an
-	// openChallenge() call against for a given miss.
-	//
-	// Optional. When nil OR when the resolver returns ("", false) for
-	// a given CID, on-chain auto-submit is skipped for that CID (the
-	// challenger still records the miss locally). The canonical
-	// implementation is *plutus/blob.MemoryRegistry populated from the
-	// mesh-observed pin acceptances.
+	// EscrowResolver names the escrow a holder bonded for a CID. Nil uses
+	// the runtime's holder record, which learns each address from the
+	// holder's signed acceptance.
 	EscrowResolver EscrowCIDResolver
+
+	// Pinning is paid pinning: the operator's replicator policy (off by
+	// default) and the seller side's factories and terms; see PinningConfig.
+	Pinning PinningConfig
+
+	// TxSubmitters makes this node a broadcast witness for each chain it
+	// names: requests on the broadcast topic are submitted there and
+	// answered, signed with the node's identity. Empty serves none.
+	TxSubmitters map[string]witness.TxSubmitter
 }
 
-// EscrowCIDResolver resolves a CID string to the on-chain escrow
-// contract address. Kept as a separate small interface (instead of
-// hanging off EscrowClient) so test runtimes can supply an explicit
-// cid→addr table without implementing the full EscrowClient surface.
+// EscrowCIDResolver names the escrow holder bonded for cid (one escrow per
+// holder and CID). The second result is false when none is known.
 type EscrowCIDResolver interface {
-	// EscrowAddressForCID returns the deployed PlutusStorageEscrow
-	// address for the given CID string (the same string used as an
-	// onchain.PieceSource key). Second return is false when the
-	// caller has not yet recorded a mapping for this CID.
-	EscrowAddressForCID(cid string) (string, bool)
+	EscrowAddressFor(cid, holder string) (string, bool)
 }
 
 // MaintainerWallet is a per-chain wallet entry: where the encrypted
@@ -404,6 +397,9 @@ func (c *Config) ApplyDefaults(baseDir string) {
 // Validate returns an error describing any field that is
 // self-inconsistent or incompatible with an enabled role.
 func (c Config) Validate() error {
+	if c.Node == nil {
+		return errors.New("mesh: Config.Node is required: the host composes the marketplace's swarm node")
+	}
 	if c.StorageMaxPct < 0 || c.StorageMaxPct > 100 {
 		return fmt.Errorf("mesh: StorageMaxPct out of range: %d", c.StorageMaxPct)
 	}

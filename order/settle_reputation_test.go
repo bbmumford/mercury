@@ -11,7 +11,6 @@ import (
 
 	"github.com/bbmumford/mercury/arbitration"
 	"github.com/bbmumford/plutus/reputation"
-	"github.com/bbmumford/whisper"
 )
 
 // signedRulingFor returns a ruling on caseID signed by priv, with the
@@ -52,7 +51,7 @@ func disputedOrder(t *testing.T) (*OrderManager, *recordingEscrow, *SettlementSe
 
 func TestSettleDisputeStoresBothPartiesRecordsAsTheArbitratorSignedThem(t *testing.T) {
 	om, esc, s, assigned, assignedPriv := disputedOrder(t)
-	rep := reputation.NewReputationService(whisper.NewEngine(), nil)
+	rep := reputation.NewReputationService(nil, nil)
 	s.SetReputationService(rep)
 	ruling := signedRulingFor(t, om, "o-1", "case-1", arbitration.RulingBuyerWins, assignedPriv)
 

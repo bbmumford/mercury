@@ -53,6 +53,7 @@ func TestSetMeshSettings_PersistsAndRoundTrips(t *testing.T) {
 	dir := t.TempDir()
 	a := &App{dataDir: dir}
 	settings := MeshSettings{
+		RelayURL:             "wss://relay.example:443",
 		Enabled:              true,
 		EnableReplication:    true,
 		EnableBlobProvider:   true,

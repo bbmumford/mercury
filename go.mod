@@ -8,7 +8,7 @@ require (
 	github.com/bbmumford/ledger v0.1.0
 	github.com/bbmumford/minerva v0.4.0
 	github.com/bbmumford/plutus v0.1.0
-	github.com/bbmumford/whisper v0.0.20
+	github.com/bbmumford/swarm v0.6.0
 	github.com/wailsapp/wails/v2 v2.12.0
 	go.opentelemetry.io/otel v1.47.0
 	golang.org/x/crypto v0.59.0
@@ -22,7 +22,6 @@ require (
 	github.com/bbmumford/filekind v0.1.2 // indirect
 	github.com/bbmumford/ratelimit v0.1.0 // indirect
 	github.com/bbmumford/reach v0.2.0 // indirect
-	github.com/bbmumford/swarm v0.2.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/bep/debounce v1.2.1 // indirect
 	github.com/btcsuite/btcd v0.24.3-0.20250318170759-4f4ea81776d6 // indirect

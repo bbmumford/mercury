@@ -25,18 +25,14 @@ import (
 	"github.com/bbmumford/mercury/reputation"
 	"github.com/bbmumford/mercury/store"
 
-	minerva_identity "github.com/bbmumford/minerva/identity"
 	minerva_messaging "github.com/bbmumford/minerva/messaging"
+	minerva_sdk "github.com/bbmumford/minerva/sdk"
 
 	plutusArb "github.com/bbmumford/plutus/arbitrator"
 	"github.com/bbmumford/plutus/escrow"
 	plutusObs "github.com/bbmumford/plutus/observability"
 	plutusRep "github.com/bbmumford/plutus/reputation"
 	"github.com/bbmumford/plutus/settle"
-
-	"github.com/bbmumford/ledger/cache"
-
-	"github.com/bbmumford/whisper"
 )
 
 // conversationChannelID returns the deterministic ChannelID for a 1:1 chat
@@ -91,13 +87,18 @@ type jsBridge struct {
 	// Filed disputes keyed by case ID.
 	disputes map[string]*arbitration.DisputeCase
 
+	// relay is the bridge's place in the mesh while it is connected
+	// (connectRelay): the network services below carry their topics on its
+	// node. While it is nil the services are local and reach no peer.
+	relay *minerva_sdk.RelaySession
+
 	// Shared services
-	engine       *whisper.Engine
 	orderMgr     *order.OrderManager
 	searchIdx    *discovery.SearchIndex
 	catMgr       *discovery.CategoryManager
 	messenger    *minerva_messaging.Messenger
 	profService  *profile.ProfileService
+	plutusRepSvc *plutusRep.ReputationService
 	reviewSvc    *reputation.ReviewService
 	mercuryRep   *reputation.MercuryReputation
 	feeCalc      *settle.FeeCalculator
@@ -139,39 +140,10 @@ type orderState struct {
 }
 
 func newJSBridge() *jsBridge {
-	engine := whisper.NewEngine()
-
 	// Generate a persistent identity keypair for the bridge lifetime.
 	identityPub, identityPriv, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		panic("mercury/wasm: generate identity key: " + err.Error())
-	}
-
-	// Build reputation from Plutus + Mercury layers
-	plutusRepSvc := plutusRep.NewReputationService(engine, nil)
-	reviewSvc := reputation.NewReviewService(engine)
-	mercuryRep := reputation.NewMercuryReputation(plutusRepSvc, reviewSvc)
-
-	// Wire the arbitration service onto a Plutus arbitrator registry so the
-	// bridge can answer getArbitrators() / submitEvidence().
-	plutusArbReg := plutusArb.NewArbitratorRegistry(engine, (*cache.DirectoryCache)(nil))
-	arbService := arbitration.NewArbitrationService(plutusArbReg, engine)
-	disputeMgr := arbitration.NewDisputeManager(arbService)
-
-	// Build a Minerva Messenger over a WhisperTransport so the WASM bridge
-	// uses the exact same messaging stack as the native SDK. The identity
-	// is the bridge's persistent keypair; passing it through a
-	// KeypairIdentity exposes Sign / Public / Private to the Messenger.
-	ident := &minerva_messaging.KeypairIdentity{
-		KP: &minerva_identity.Keypair{
-			PublicKey:  identityPub,
-			PrivateKey: identityPriv,
-		},
-	}
-	trans := minerva_messaging.NewWhisperTransport(engine)
-	messenger, err := minerva_messaging.NewMessenger(ident, trans)
-	if err != nil {
-		panic("mercury/wasm: init messenger: " + err.Error())
 	}
 
 	// Observability: mirror the MessagingSentCount metric on every send
@@ -189,20 +161,17 @@ func newJSBridge() *jsBridge {
 		myStoreHandle: -1,
 		passkeys:      []passkeyRecord{},
 		disputes:      make(map[string]*arbitration.DisputeCase),
-		engine:        engine,
 		orderMgr:      order.NewOrderManager(),
 		searchIdx:     discovery.NewSearchIndex(),
-		catMgr:        discovery.NewCategoryManager(engine),
-		messenger:     messenger,
-		profService:   profile.NewProfileService(engine),
-		reviewSvc:     reviewSvc,
-		mercuryRep:    mercuryRep,
 		feeCalc:       settle.NewFeeCalculator(),
-		arbService:    arbService,
-		disputeMgr:    disputeMgr,
-		plutusArbReg:  plutusArbReg,
 		convSubs:      make(map[minerva_messaging.ChannelID]func()),
 		peerActivity:  make(map[string]time.Time),
+	}
+
+	// The network services start local; connectRelay moves them onto a
+	// relay session's node.
+	if err := b.attach(nil); err != nil {
+		panic("mercury/wasm: " + err.Error())
 	}
 
 	return b
@@ -251,7 +220,8 @@ func (b *jsBridge) openOrAttachConversation(peer ed25519.PublicKey) (*minerva_me
 // BIP39 seed (the first 32 bytes are used as the ed25519 seed) and installs
 // it as the current identity. Rebuilds the Minerva Messenger against the
 // new identity so subsequent Conversations sign / decrypt with the right
-// key.
+// key. A relay session is keyed by the identity it joined with, so a
+// connected bridge leaves its relay first and is local afterwards.
 func (b *jsBridge) setIdentityFromSeed(seed []byte) error {
 	if len(seed) < ed25519.SeedSize {
 		return fmt.Errorf("seed too short: need %d bytes, got %d", ed25519.SeedSize, len(seed))
@@ -259,14 +229,10 @@ func (b *jsBridge) setIdentityFromSeed(seed []byte) error {
 	priv := ed25519.NewKeyFromSeed(seed[:ed25519.SeedSize])
 	pub := priv.Public().(ed25519.PublicKey)
 
-	ident := &minerva_messaging.KeypairIdentity{
-		KP: &minerva_identity.Keypair{
-			PublicKey:  pub,
-			PrivateKey: priv,
-		},
+	if err := b.leaveRelay(); err != nil {
+		return fmt.Errorf("leave relay: %w", err)
 	}
-	trans := minerva_messaging.NewWhisperTransport(b.engine)
-	messenger, err := minerva_messaging.NewMessenger(ident, trans)
+	messenger, err := newMessenger(pub, priv, nil)
 	if err != nil {
 		return fmt.Errorf("rebuild messenger: %w", err)
 	}
@@ -274,15 +240,7 @@ func (b *jsBridge) setIdentityFromSeed(seed []byte) error {
 	b.mu.Lock()
 	// Tear down the previous messenger's conversations (closes transport
 	// subscriptions and clears per-channel state).
-	if b.messenger != nil {
-		_ = b.messenger.Close()
-	}
-	for _, unsub := range b.convSubs {
-		if unsub != nil {
-			unsub()
-		}
-	}
-	b.convSubs = make(map[minerva_messaging.ChannelID]func())
+	b.swapMessengerLocked(nil)
 	b.identityPub = pub
 	b.identityPriv = priv
 	b.messenger = messenger

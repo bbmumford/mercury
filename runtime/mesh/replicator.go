@@ -26,7 +26,6 @@ import (
 	"github.com/bbmumford/minerva/identity"
 	minerva_sdk "github.com/bbmumford/minerva/sdk"
 	plutusblob "github.com/bbmumford/plutus/blob"
-	"github.com/bbmumford/whisper"
 )
 
 // quotaObservePollInterval is how often we mirror the quota manager's
@@ -106,7 +105,7 @@ func (r *Runtime) startBlobReplicator(ctx context.Context) error {
 	pubkey := r.plutus.IdentityKey.Public().(ed25519.PublicKey)
 	peerID := string(identity.PeerIDFromPublicKey(pubkey))
 
-	resolver, err := resolve.New(store, r.plutus.Engine, resolve.Config{
+	resolver, err := resolve.New(store, treeQuery{node: r.cfg.Node, local: r.localHandler}, resolve.Config{
 		PeerID: peerID,
 	})
 	if err != nil {
@@ -114,19 +113,11 @@ func (r *Runtime) startBlobReplicator(ctx context.Context) error {
 	}
 	r.blobResolver = resolver
 
-	if err := registerBlobTopic(r.plutus.Engine, resolve.TopicBlobFind, whisper.TopicConfig{
-		Mode:    whisper.RequestResponse,
-		Handler: resolver,
-	}); err != nil {
-		return fmt.Errorf("mesh: register %s: %w", resolve.TopicBlobFind, err)
-	}
-	if err := registerBlobTopic(r.plutus.Engine, advertise.TopicBlobHave, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-	}); err != nil {
-		return fmt.Errorf("mesh: register %s: %w", advertise.TopicBlobHave, err)
+	if err := r.serveRequests(resolve.TopicBlobFind, resolver); err != nil {
+		return err
 	}
 
-	advertiser, err := advertise.New(store, r.plutus.Engine, advertise.Config{
+	advertiser, err := advertise.New(store, broadcastTopic{node: r.cfg.Node}, advertise.Config{
 		PeerID: peerID,
 		Signer: advertise.Ed25519Signer{Priv: r.plutus.IdentityKey},
 	})
@@ -304,18 +295,6 @@ func replyBlobFetch(ctx context.Context, stream *minerva_sdk.Stream, resp fetch.
 	if err := writeMinervaFrame(ctx, stream, respBytes); err != nil {
 		log.Printf("mesh: write blob response: %v", err)
 	}
-}
-
-// registerBlobTopic swallows the "already registered" sentinel so the
-// call is safe when Plutus itself has pre-registered the topic.
-func registerBlobTopic(engine *whisper.Engine, name string, cfg whisper.TopicConfig) error {
-	if err := engine.RegisterTopic(name, cfg); err != nil {
-		if _, exists := engine.Registry().Get(name); exists {
-			return nil
-		}
-		return err
-	}
-	return nil
 }
 
 // observeQuota pushes qMgr's current budget + pressure into the status

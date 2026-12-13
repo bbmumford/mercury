@@ -6,10 +6,14 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"testing"
 	"time"
 
 	meshruntime "github.com/bbmumford/mercury/runtime/mesh"
+	minerva_sdk "github.com/bbmumford/minerva/sdk"
+	"github.com/bbmumford/swarm"
 )
 
 // TestMeshRuntime_StartStopCycle verifies mercury-node can construct
@@ -18,7 +22,32 @@ import (
 // disabled so Neutrino does not attempt P2P DNS seeding on CI.
 func TestMeshRuntime_StartStopCycle(t *testing.T) {
 	t.Parallel()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The host composes the marketplace's swarm node over a relay transport
+	// (mercury-node's JoinRelayNode); one with no relay connection runs the
+	// same lifecycle.
+	sn, err := swarm.New(swarm.Config{PrivKey: priv, TrustCheck: minerva_sdk.VerifiedRecordTrust})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = sn.Stop() }()
+	relay, err := minerva_sdk.NewRelayTransport(priv, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = relay.Close() }()
+	if err := swarm.Wire(sn, relay); err != nil {
+		t.Fatal(err)
+	}
+	node, ok := sn.(meshruntime.Node)
+	if !ok {
+		t.Fatalf("the swarm node %T is no marketplace node", sn)
+	}
 	cfg := meshruntime.Config{
+		Node:                     node,
 		EnableReplication:        true,
 		EnableBlobProvider:       true,
 		EnableMessageRelay:       true,

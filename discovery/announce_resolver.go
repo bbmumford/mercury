@@ -7,10 +7,11 @@ package discovery
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"sync"
 	"time"
 
-	"github.com/bbmumford/whisper"
+	"github.com/bbmumford/mercury/internal/swarmtopic"
 )
 
 const (
@@ -26,7 +27,8 @@ const (
 // It subscribes to the mercury.announce gossip topic and validates + caches
 // incoming AnnounceRecords, providing a lookup API for peer addresses.
 type AnnounceResolver struct {
-	whisper *whisper.Engine
+	node    swarmtopic.Node
+	subs    swarmtopic.Subscriptions
 	mu      sync.RWMutex
 	records map[string]*AnnounceRecord // hex pubkey -> latest announcement
 	maxAge  time.Duration
@@ -36,9 +38,9 @@ type AnnounceResolver struct {
 }
 
 // NewAnnounceResolver creates a resolver that caches peer announcements.
-func NewAnnounceResolver(engine *whisper.Engine) *AnnounceResolver {
+func NewAnnounceResolver(node swarmtopic.Node) *AnnounceResolver {
 	return &AnnounceResolver{
-		whisper: engine,
+		node:    node,
 		records: make(map[string]*AnnounceRecord),
 		maxAge:  defaultMaxAge,
 		stopped: make(chan struct{}),
@@ -52,17 +54,13 @@ func (r *AnnounceResolver) SetMaxAge(d time.Duration) {
 	r.maxAge = d
 }
 
-// Start registers the gossip topic, subscribes for incoming announcements,
-// and starts a background prune loop.
+// Start subscribes for incoming announcements and starts a background prune
+// loop.
 func (r *AnnounceResolver) Start(ctx context.Context) error {
-	// Register the announce topic (tolerate if already registered by Announcer).
-	_ = r.whisper.RegisterTopic(TopicAnnounce, whisper.TopicConfig{
-		Mode: whisper.BroadcastOnly,
-		TTL:  announceTTL,
-	})
-
-	// Subscribe to incoming announcements.
-	r.whisper.Subscribe(TopicAnnounce, &announceSubscriber{resolver: r})
+	// Subscribe to incoming announcements; Stop releases the subscription.
+	if err := r.subs.Subscribe(r.node, TopicAnnounce, &announceSubscriber{resolver: r}); err != nil {
+		return fmt.Errorf("discovery: subscribe to announcements: %w", err)
+	}
 
 	ctx, cancel := context.WithCancel(ctx)
 	r.cancel = cancel
@@ -86,8 +84,11 @@ func (r *AnnounceResolver) Start(ctx context.Context) error {
 	return nil
 }
 
-// Stop cancels the prune loop.
+// Stop releases the announcement subscription on the host's node, which
+// outlives the resolver, and cancels the prune loop. After Stop no
+// announcement reaches the resolver, and Start refuses to subscribe again.
 func (r *AnnounceResolver) Stop() {
+	r.subs.Close()
 	r.mu.Lock()
 	cancel := r.cancel
 	r.mu.Unlock()
@@ -174,7 +175,7 @@ func (r *AnnounceResolver) handleAnnouncement(rec *AnnounceRecord) {
 	r.records[hexKey] = rec
 }
 
-// announceSubscriber implements whisper.Subscriber for the announce topic.
+// announceSubscriber implements swarmtopic.Receiver for the announce topic.
 type announceSubscriber struct {
 	resolver *AnnounceResolver
 }
