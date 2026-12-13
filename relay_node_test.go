@@ -26,7 +26,11 @@ func TestANativeProcessComposesItsNodeOverARelay(t *testing.T) {
 	}
 	srv := httptest.NewServer(relay)
 	defer srv.Close()
-	defer relay.Close()
+	defer func() {
+		if err := relay.Close(); err != nil {
+			t.Errorf("closing the relay: %v", err)
+		}
+	}()
 	_, key, _ := ed25519.GenerateKey(rand.Reader)
 	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancel()
@@ -34,7 +38,11 @@ func TestANativeProcessComposesItsNodeOverARelay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s.Close()
+	defer func() {
+		if err := s.Close(); err != nil {
+			t.Errorf("closing the session: %v", err)
+		}
+	}()
 	if s.Relay() != relay.LocalID() {
 		t.Fatalf("the session proved %q, want the relay %q", s.Relay(), relay.LocalID())
 	}

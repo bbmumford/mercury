@@ -212,7 +212,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("mercury-node: %v", err)
 	}
-	defer relaySession.Close()
+	defer func() {
+		if err := relaySession.Close(); err != nil {
+			log.Printf("mercury-node: closing the relay session: %v", err)
+		}
+	}()
 	log.Printf("mercury-node: joined the mesh through relay %s", relaySession.Relay())
 
 	// Build SDK config.

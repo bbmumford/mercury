@@ -20,10 +20,6 @@ const (
 	// TopicAnnounce is the gossip topic for node reachability announcements.
 	TopicAnnounce = "mercury.announce"
 
-	// announceTTL is the TTL for announcements on the gossip topic.
-	// Set to 10 minutes so stale nodes drop out automatically.
-	announceTTL = 10 * time.Minute
-
 	// defaultAnnounceInterval is how often announcements are re-published.
 	defaultAnnounceInterval = 5 * time.Minute
 )
