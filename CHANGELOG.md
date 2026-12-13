@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.3.0](https://github.com/bbmumford/mercury/compare/v0.2.1...v0.3.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* the marketplace runs on its host's swarm node (a relay's in mercury-node and the desktop app, the device mesh's on an ORBTR host) instead of whisper; a replicator pins what it holds for each escrow's term and answers that escrow's challenges, each escrow is routed to its chain's relayed client, and the pinning section names each chain's escrow factory, token and gas ceiling
+
+### Features
+
+* the marketplace runs on its host's swarm node (a relay's in mercury-node and the desktop app, the device mesh's on an ORBTR host) instead of whisper; a replicator pins what it holds for each escrow's term and answers that escrow's challenges, each escrow is routed to its chain's relayed client, and the pinning section names each chain's escrow factory, token and gas ceiling ([62fbbdb](https://github.com/bbmumford/mercury/commit/62fbbdbf055e94e1637973dfdee659742aec5c8a))
+
+
+### Bug Fixes
+
+* mercury-node logs the error from closing its relay session instead of dropping it, the relay test fails when the relay or its session reports an error on close, and the announce package's unused announceTTL constant is gone ([a58fa18](https://github.com/bbmumford/mercury/commit/a58fa18cc609b33c25525f288e14a6a76ca3bab5))
+
 ## [0.2.1](https://github.com/bbmumford/mercury/compare/v0.2.0...v0.2.1) (2026-12-08)
 
 
